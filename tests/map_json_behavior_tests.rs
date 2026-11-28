@@ -573,6 +573,24 @@ fn unit_scalar_array_and_map_round_trip() {
 }
 
 #[test]
+fn typed_json_encode_sorts_nested_object_keys() {
+    let source = r#"
+        use json;
+        struct Payload { stats: [map<int>], label: string }
+        let mut values: map<int> = {};
+        values["z"] = 1;
+        values["a"] = 2;
+        values["m"] = 3;
+        let value: Payload = {stats: [values, {}], label: "public"};
+        json::encode(value);
+    "#;
+    assert_eq!(
+        eval(source),
+        Value::string(r#"{"label":"public","stats":[{"a":2,"m":3,"z":1},{}]}"#),
+    );
+}
+
+#[test]
 fn option_unit_field_none_omits_and_some_encodes_null() {
     let source = r#"
         use json;

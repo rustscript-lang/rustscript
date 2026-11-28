@@ -35,7 +35,9 @@ pub(super) fn encode_typed(
 ) -> VmResult<String> {
     let schema = prepare_json_schema(descriptor, &names)?;
     charge_value(value, &mut 0)?;
-    let json = encode_value(value, &schema, Position::Value, 0, &names)?;
+    let mut json = encode_value(value, &schema, Position::Value, 0, &names)?;
+    // Keep lexical key order even if a downstream crate enables preserve_order.
+    json.sort_all_objects();
     serde_json::to_string(&json)
         .map_err(|err| VmError::HostError(format!("typed json encode: {err}")))
 }
