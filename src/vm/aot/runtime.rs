@@ -26,6 +26,11 @@ impl Vm {
         self.engine.aot_exec_count
     }
 
+    /// Reports whether AOT execution has handed control back to the interpreter.
+    pub fn aot_interpreter_boundary_hit(&self) -> bool {
+        self.engine.aot_interpreter_boundary_hit
+    }
+
     pub fn aot_resume_ips(&self) -> Option<&[usize]> {
         self.engine
             .aot_program
