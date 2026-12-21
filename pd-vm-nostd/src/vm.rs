@@ -811,7 +811,8 @@ impl<C> Vm<C> {
     fn call_core_builtin(&mut self, index: u16, arity: u8) -> Option<VmResult<()>> {
         use super::generated_builtin_ids::{
             ARRAY_NEW_CALL_INDEX, ARRAY_PUSH_CALL_INDEX, BIND_CALLABLE_CALL_INDEX,
-            CHECKED_INT_FROM_NUMBER_CALL_INDEX, CONCAT_CALL_INDEX, DETACH_LOCAL_CALL_INDEX,
+            CHECKED_INT_FROM_NUMBER_CALL_INDEX, COMPAT_UNITS_TO_TEXT_CALL_INDEX, CONCAT_CALL_INDEX,
+            DETACH_LOCAL_CALL_INDEX,
             GET_CALL_INDEX, HAS_CALL_INDEX, JSON_DECODE_TYPED_CALL_INDEX,
             JSON_ENCODE_TYPED_CALL_INDEX, LOGICAL_RENDER_CALL_INDEX, MAP_EDIT_CALL_INDEX,
             MAP_NEW_CALL_INDEX, SET_CALL_INDEX,
@@ -1062,6 +1063,30 @@ impl<C> Vm<C> {
                 };
                 self.stack.truncate(start);
                 self.stack.push(Value::Int(value));
+                Ok(())
+            }
+            COMPAT_UNITS_TO_TEXT_CALL_INDEX => {
+                if let Err(error) = self.require_builtin_arity("__compat_units_to_text", arity, 1)
+                {
+                    return Some(Err(error));
+                }
+                let start = match self.stack.len().checked_sub(1) {
+                    Some(start) => start,
+                    None => return Some(Err(VmError::StackUnderflow)),
+                };
+                let Value::Array(values) = self.stack[start].clone() else {
+                    return Some(Err(VmError::TypeMismatch("UTF-16 code units")));
+                };
+                let mut units = Vec::with_capacity(values.len());
+                for value in values.iter() {
+                    match value {
+                        Value::Int(unit) if (0..=0xFFFF).contains(unit) => units.push(*unit as u16),
+                        _ => return Some(Err(VmError::TypeMismatch("UTF-16 code unit"))),
+                    }
+                }
+                let text = String::from_utf16_lossy(&units);
+                self.stack.truncate(start);
+                self.stack.push(Value::string(text));
                 Ok(())
             }
             _ => return None,
