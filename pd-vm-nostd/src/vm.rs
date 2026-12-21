@@ -1075,7 +1075,7 @@ impl<C> Vm<C> {
                     None => return Some(Err(VmError::StackUnderflow)),
                 };
                 let Value::Array(values) = self.stack[start].clone() else {
-                    return Some(Err(VmError::TypeMismatch("UTF-16 code units")));
+                    return Some(Err(VmError::TypeMismatch("array")));
                 };
                 let mut units = Vec::with_capacity(values.len());
                 for value in values.iter() {
