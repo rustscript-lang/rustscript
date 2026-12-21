@@ -34,8 +34,9 @@ const SQLITE_RESERVED_TOP_END: u16 = u16::MAX;
 
 /// Reserved sentinel gap inside the special-call block (see the catalog docs
 /// and `core.rs::internal_builtins_have_unique_reserved_call_indices`).
-/// `0xFF90` is owned by `__checked_int_from_number`.
-const RESERVED_GAP_START: u16 = 0xFF91;
+/// `0xFF90` is owned by `__checked_int_from_number`; `0xFF91` is owned by
+/// `__compat_units_to_text`.
+const RESERVED_GAP_START: u16 = 0xFF92;
 const RESERVED_GAP_END: u16 = 0xFF92;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,7 +198,7 @@ fn static_builtin_ids_are_frozen() {
     }
 
     // Reserved sentinel ranges stay empty: the extension block (future
-    // builtins and host imports) and the 0xFF91..=0xFF92 gap.
+    // builtins and host imports) and the 0xFF92 sentinel slot.
     for entry in &entries {
         assert!(
             entry.id > EXTENSION_BLOCK_END,

@@ -526,6 +526,31 @@ pub(crate) fn builtin_to_string_impl(value: VmValueRef<'_>) -> String {
     render_value_for_display(value)
 }
 
+/// Decode a guest array of UTF-16 code units into a host string.
+///
+/// Each element must be an `Int` in `0..=0xFFFF`. Surrogate pairs and unpaired
+/// surrogates are decoded with `String::from_utf16_lossy`, which substitutes
+/// U+FFFD for a lone surrogate instead of failing or panicking.
+fn decode_utf16_units(units: &[Value]) -> VmResult<String> {
+    let units = units
+        .iter()
+        .map(|value| match value {
+            Value::Int(unit) => {
+                u16::try_from(*unit).map_err(|_| VmError::TypeMismatch("UTF-16 code unit"))
+            }
+            _ => Err(VmError::TypeMismatch("UTF-16 code unit")),
+        })
+        .collect::<VmResult<Vec<u16>>>()?;
+    Ok(String::from_utf16_lossy(&units))
+}
+
+/// Compiler-private UTF-16 code-unit array to text conversion. Not
+/// language-visible.
+#[pd_host_function(name = "__compat_units_to_text")]
+pub(super) fn builtin_compat_units_to_text_impl(units: VmArrayRef<'_>) -> VmResult<String> {
+    decode_utf16_units(units)
+}
+
 /// Render a format template against an array of positional values.
 #[pd_host_function(name = "__format_template")]
 pub(super) fn builtin_format_template_impl(
@@ -1045,6 +1070,7 @@ pub(super) fn core_host_module() -> super::host_modules::StandardHostModule {
         builtin_has_map_descriptor,
         builtin_type_of_descriptor,
         builtin_to_string_descriptor,
+        builtin_compat_units_to_text_descriptor,
         builtin_format_template_descriptor,
         builtin_set_array_descriptor,
         builtin_set_map_descriptor,
@@ -1082,6 +1108,7 @@ mod tests {
     fn internal_builtins_have_unique_reserved_call_indices() {
         let reserved = [
             (BuiltinFunction::CheckedIntFromNumber, 0xFF90),
+            (BuiltinFunction::CompatUnitsToText, 0xFF91),
             (BuiltinFunction::MapIterInit, 0xFF99),
             (BuiltinFunction::MapIterNext, 0xFF98),
             (BuiltinFunction::MapIterTakeKey, 0xFF97),
@@ -1107,7 +1134,7 @@ mod tests {
                 "internal callable metadata operation must not be language-visible: {name}"
             );
         }
-        for reserved_index in 0xFF91..=0xFF92 {
+        for reserved_index in 0xFF92..=0xFF92 {
             assert_eq!(BuiltinFunction::from_call_index(reserved_index), None);
         }
     }
@@ -1455,5 +1482,94 @@ mod tests {
                 .expect("the rejected arity VM must reset for reuse");
             assert_eq!(vm.host_context().resource_count(), 0);
         }
+    }
+
+    #[test]
+    fn compat_units_to_text_decodes_bmp_text() {
+        let units = [Value::Int(0x48), Value::Int(0x69), Value::Int(0x263A)];
+        assert_eq!(
+            builtin_compat_units_to_text_impl(&units).expect("decode BMP units"),
+            "Hi\u{263A}"
+        );
+    }
+
+    #[test]
+    fn compat_units_to_text_decodes_astral_surrogate_pair() {
+        let units = [Value::Int(0xD83D), Value::Int(0xDE00)];
+        assert_eq!(
+            builtin_compat_units_to_text_impl(&units).expect("decode surrogate pair"),
+            "\u{1F600}"
+        );
+    }
+
+    #[test]
+    fn compat_units_to_text_decodes_empty_array() {
+        let units: Vec<Value> = Vec::new();
+        assert_eq!(
+            builtin_compat_units_to_text_impl(&units).expect("decode empty units"),
+            ""
+        );
+    }
+
+    #[test]
+    fn compat_units_to_text_replaces_lone_surrogate() {
+        let units = [Value::Int(0xD83D)];
+        assert_eq!(
+            builtin_compat_units_to_text_impl(&units).expect("decode lone surrogate"),
+            "\u{FFFD}"
+        );
+    }
+
+    #[test]
+    fn compat_units_to_text_rejects_out_of_range_int() {
+        for invalid in [-1, 0x1_0000, i64::MAX] {
+            let units = [Value::Int(invalid)];
+            assert!(
+                matches!(
+                    builtin_compat_units_to_text_impl(&units),
+                    Err(VmError::TypeMismatch("UTF-16 code unit"))
+                ),
+                "unit 0x{invalid:X} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_units_to_text_rejects_non_int() {
+        for invalid in [
+            Value::Null,
+            Value::Bool(true),
+            Value::Float(65.0),
+            Value::string("A"),
+        ] {
+            let units = [invalid];
+            assert!(
+                matches!(
+                    builtin_compat_units_to_text_impl(&units),
+                    Err(VmError::TypeMismatch("UTF-16 code unit"))
+                ),
+                "non-int UTF-16 unit must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_units_to_text_dispatches_through_builtin_call() {
+        use crate::builtins::runtime::{BuiltinCallOutcome, execute_builtin_call};
+        use crate::vm::Vm;
+        use crate::{OpCode, Program};
+
+        let mut vm = Vm::new(Program::new(Vec::new(), vec![OpCode::Ret as u8]));
+        let mut args = [Value::array(vec![Value::Int(0x48), Value::Int(0x69)])];
+        let outcome = execute_builtin_call(&mut vm, BuiltinFunction::CompatUnitsToText, &mut args)
+            .expect("decode through builtin dispatch");
+
+        let BuiltinCallOutcome::Return(values) = outcome else {
+            panic!("compat units-to-text must return a value");
+        };
+        let [Value::String(text)] = values.as_slice() else {
+            panic!("compat units-to-text must return one string");
+        };
+        assert_eq!(text.as_str(), "Hi");
     }
 }

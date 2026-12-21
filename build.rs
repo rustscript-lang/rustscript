@@ -1881,6 +1881,7 @@ fn appended_builtin_order() -> &'static [&'static str] {
         "__json_encode_typed",
         "__logical_render",
         "__map_edit",
+        "__compat_units_to_text",
     ]
 }
 
