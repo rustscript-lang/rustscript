@@ -26,6 +26,9 @@
 // - Class is one of Ordinary | Internal | Special. Internal entries are the
 //   `__`-prefixed lowering builtins; Special entries are the remaining
 //   special-call builtins; both live in the special-call block.
+// - The special-call block (0xFF8C ..= 0xFFA1) is fully assigned as of
+//   0xFF92; adding another internal/special entry requires extending the
+//   block contract first.
 // - The feature gate column names the cargo feature gating the runtime
 //   implementation, or `none`.
 //
@@ -147,6 +150,7 @@ builtin_id!(0xFF94, "__bind_callable", BindCallable, Internal, none);
 builtin_id!(0xFF93, "__detach_local", DetachLocal, Internal, none);
 builtin_id!(0xFF90, "__checked_int_from_number", CheckedIntFromNumber, Internal, none);
 builtin_id!(0xFF91, "__compat_units_to_text", CompatUnitsToText, Internal, none);
+builtin_id!(0xFF92, "__compat_text_to_units", CompatTextToUnits, Internal, none);
 builtin_id!(0xFF8C, "__json_decode_typed", JsonDecodeTyped, Internal, none);
 builtin_id!(0xFF8D, "__json_encode_typed", JsonEncodeTyped, Internal, none);
 builtin_id!(0xFF8E, "__logical_render", LogicalRender, Internal, none);

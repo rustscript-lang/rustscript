@@ -32,12 +32,12 @@ const SQLITE_RESERVED_TOP_START: u16 = 0xFFFC;
 #[cfg(all(feature = "sqlite", not(target_family = "wasm")))]
 const SQLITE_RESERVED_TOP_END: u16 = u16::MAX;
 
-/// Reserved sentinel gap inside the special-call block (see the catalog docs
-/// and `core.rs::internal_builtins_have_unique_reserved_call_indices`).
-/// `0xFF90` is owned by `__checked_int_from_number`; `0xFF91` is owned by
-/// `__compat_units_to_text`.
-const RESERVED_GAP_START: u16 = 0xFF92;
-const RESERVED_GAP_END: u16 = 0xFF92;
+/// Reserved sentinel boundary inside the special-call block (see the catalog
+/// docs and `core.rs::internal_builtins_have_unique_reserved_call_indices`).
+/// `0xFF90` is owned by `__checked_int_from_number`, `0xFF91` by
+/// `__compat_units_to_text`, and `0xFF92` by `__compat_text_to_units`; the
+/// special-call block is fully assigned.
+const SPECIAL_CALL_SLOT_COUNT: u16 = SPECIAL_CALL_BLOCK_END - SPECIAL_CALL_BLOCK_START + 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CatalogEntry {
@@ -198,7 +198,8 @@ fn static_builtin_ids_are_frozen() {
     }
 
     // Reserved sentinel ranges stay empty: the extension block (future
-    // builtins and host imports) and the 0xFF92 sentinel slot.
+    // builtins and host imports). The special-call block, by contrast, is
+    // fully assigned through `0xFF92`.
     for entry in &entries {
         assert!(
             entry.id > EXTENSION_BLOCK_END,
@@ -206,13 +207,20 @@ fn static_builtin_ids_are_frozen() {
             entry.id,
             entry.source_name
         );
-        assert!(
-            !(RESERVED_GAP_START..=RESERVED_GAP_END).contains(&entry.id),
-            "id 0x{:04X} of '{}' falls in the reserved sentinel gap",
-            entry.id,
-            entry.source_name
-        );
     }
+
+    let mut special_ids: Vec<u16> = entries
+        .iter()
+        .filter(|entry| (SPECIAL_CALL_BLOCK_START..=SPECIAL_CALL_BLOCK_END).contains(&entry.id))
+        .map(|entry| entry.id)
+        .collect();
+    special_ids.sort_unstable();
+    assert_eq!(
+        special_ids,
+        (SPECIAL_CALL_BLOCK_START..=SPECIAL_CALL_BLOCK_END).collect::<Vec<_>>(),
+        "the special-call block must be fully assigned; the reserved sentinel gap is closed"
+    );
+    assert_eq!(special_ids.len(), usize::from(SPECIAL_CALL_SLOT_COUNT));
 
     // No static builtin ID may overlap the bytecode opcode space (u8).
     assert!(
@@ -433,8 +441,7 @@ fn appending_or_reordering_catalog_entries_does_not_renumber_existing_ids() {
 
 /// The checked Number-to-Int internal builtin owns the sentinel-adjacent
 /// 0xFF90 slot with one explicit catalog ID: source name, Rust variant, class,
-/// generated enum name, and reverse lookup all agree, and the remaining
-/// sentinel slots stay free.
+/// generated enum name, and reverse lookup all agree.
 #[test]
 fn checked_int_from_number_owns_explicit_sentinel_adjacent_id() {
     let entries = parse_catalog(&catalog_source());
@@ -456,11 +463,37 @@ fn checked_int_from_number_owns_explicit_sentinel_adjacent_id() {
             .map(|builtin| builtin.name()),
         Some("__checked_int_from_number")
     );
+}
 
-    for reserved in [RESERVED_GAP_START, RESERVED_GAP_END] {
-        assert!(
-            entries.iter().all(|entry| entry.id != reserved),
-            "sentinel slot 0x{reserved:04X} must stay unassigned"
-        );
-    }
+/// `__compat_text_to_units` owns the final free special-call slot (0xFF92);
+/// assigning it closes the reserved sentinel gap.
+#[test]
+fn compat_text_to_units_owns_final_special_call_slot() {
+    let entries = parse_catalog(&catalog_source());
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id == 0xFF92)
+        .expect("0xFF92 must be assigned to the compat text-to-units builtin");
+    assert_eq!(entry.source_name, "__compat_text_to_units");
+    assert_eq!(entry.variant, "CompatTextToUnits");
+    assert_eq!(entry.class, "Internal");
+    assert_eq!(entry.feature_gate, "none");
+
+    // Internal names remain unavailable through the guest-facing source lookup.
+    assert_eq!(builtin_call_index("__compat_text_to_units"), None);
+    assert_eq!(
+        BUILTIN_CATALOG
+            .iter()
+            .find(|builtin| builtin.call_index() == 0xFF92)
+            .map(|builtin| builtin.name()),
+        Some("__compat_text_to_units")
+    );
+
+    let free: Vec<u16> = (SPECIAL_CALL_BLOCK_START..=SPECIAL_CALL_BLOCK_END)
+        .filter(|candidate| entries.iter().all(|entry| entry.id != *candidate))
+        .collect();
+    assert!(
+        free.is_empty(),
+        "the special-call block must have no free slot after 0xFF92: {free:?}"
+    );
 }

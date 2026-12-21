@@ -1882,6 +1882,7 @@ fn appended_builtin_order() -> &'static [&'static str] {
         "__logical_render",
         "__map_edit",
         "__compat_units_to_text",
+        "__compat_text_to_units",
     ]
 }
 

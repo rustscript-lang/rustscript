@@ -551,6 +551,19 @@ pub(super) fn builtin_compat_units_to_text_impl(units: VmArrayRef<'_>) -> VmResu
     decode_utf16_units(units)
 }
 
+/// Compiler-private text to UTF-16 code-unit array conversion. Not
+/// language-visible.
+///
+/// Encodes with `str::encode_utf16`, so every element is an `Int` in
+/// `0..=0xFFFF`: BMP scalars yield one unit and astral scalars yield a
+/// surrogate pair (`0xD800..=0xDFFF`).
+#[pd_host_function(name = "__compat_text_to_units")]
+pub(super) fn builtin_compat_text_to_units_impl(text: &str) -> VmArray {
+    text.encode_utf16()
+        .map(|unit| Value::Int(i64::from(unit)))
+        .collect()
+}
+
 /// Render a format template against an array of positional values.
 #[pd_host_function(name = "__format_template")]
 pub(super) fn builtin_format_template_impl(
@@ -1071,6 +1084,7 @@ pub(super) fn core_host_module() -> super::host_modules::StandardHostModule {
         builtin_type_of_descriptor,
         builtin_to_string_descriptor,
         builtin_compat_units_to_text_descriptor,
+        builtin_compat_text_to_units_descriptor,
         builtin_format_template_descriptor,
         builtin_set_array_descriptor,
         builtin_set_map_descriptor,
@@ -1109,6 +1123,7 @@ mod tests {
         let reserved = [
             (BuiltinFunction::CheckedIntFromNumber, 0xFF90),
             (BuiltinFunction::CompatUnitsToText, 0xFF91),
+            (BuiltinFunction::CompatTextToUnits, 0xFF92),
             (BuiltinFunction::MapIterInit, 0xFF99),
             (BuiltinFunction::MapIterNext, 0xFF98),
             (BuiltinFunction::MapIterTakeKey, 0xFF97),
@@ -1126,6 +1141,8 @@ mod tests {
             "__bind_callable",
             "__detach_local",
             "__checked_int_from_number",
+            "__compat_units_to_text",
+            "__compat_text_to_units",
         ] {
             assert!(
                 !crate::builtins::language_builtin_specs()
@@ -1133,9 +1150,6 @@ mod tests {
                     .any(|spec| spec.name == name),
                 "internal callable metadata operation must not be language-visible: {name}"
             );
-        }
-        for reserved_index in 0xFF92..=0xFF92 {
-            assert_eq!(BuiltinFunction::from_call_index(reserved_index), None);
         }
     }
 
@@ -1571,5 +1585,70 @@ mod tests {
             panic!("compat units-to-text must return one string");
         };
         assert_eq!(text.as_str(), "Hi");
+    }
+
+    #[test]
+    fn compat_text_to_units_encodes_bmp_text() {
+        assert_eq!(
+            builtin_compat_text_to_units_impl("Hi\u{263A}"),
+            vec![Value::Int(0x48), Value::Int(0x69), Value::Int(0x263A)]
+        );
+    }
+
+    #[test]
+    fn compat_text_to_units_encodes_astral_surrogate_pair() {
+        assert_eq!(
+            builtin_compat_text_to_units_impl("\u{1F600}"),
+            vec![Value::Int(0xD83D), Value::Int(0xDE00)]
+        );
+    }
+
+    #[test]
+    fn compat_text_to_units_encodes_empty_string() {
+        assert!(builtin_compat_text_to_units_impl("").is_empty());
+    }
+
+    #[test]
+    fn compat_text_to_units_rejects_non_string() {
+        for invalid in [
+            Value::Null,
+            Value::Bool(true),
+            Value::Int(0x48),
+            Value::array(vec![Value::Int(0x48)]),
+            Value::bytes(vec![0x48]),
+            Value::map(Vec::new()),
+        ] {
+            let args = [invalid];
+            assert!(
+                matches!(
+                    builtin_compat_text_to_units(&args),
+                    Err(VmError::TypeMismatch("string"))
+                ),
+                "non-string argument must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_text_to_units_dispatches_through_builtin_call() {
+        use crate::builtins::runtime::{BuiltinCallOutcome, execute_builtin_call};
+        use crate::vm::Vm;
+        use crate::{OpCode, Program};
+
+        let mut vm = Vm::new(Program::new(Vec::new(), vec![OpCode::Ret as u8]));
+        let mut args = [Value::string("\u{1F600}")];
+        let outcome = execute_builtin_call(&mut vm, BuiltinFunction::CompatTextToUnits, &mut args)
+            .expect("encode through builtin dispatch");
+
+        let BuiltinCallOutcome::Return(values) = outcome else {
+            panic!("compat text-to-units must return a value");
+        };
+        let [Value::Array(units)] = values.as_slice() else {
+            panic!("compat text-to-units must return one array");
+        };
+        assert_eq!(
+            units.as_ref(),
+            &vec![Value::Int(0xD83D), Value::Int(0xDE00)]
+        );
     }
 }

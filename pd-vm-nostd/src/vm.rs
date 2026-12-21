@@ -811,8 +811,8 @@ impl<C> Vm<C> {
     fn call_core_builtin(&mut self, index: u16, arity: u8) -> Option<VmResult<()>> {
         use super::generated_builtin_ids::{
             ARRAY_NEW_CALL_INDEX, ARRAY_PUSH_CALL_INDEX, BIND_CALLABLE_CALL_INDEX,
-            CHECKED_INT_FROM_NUMBER_CALL_INDEX, COMPAT_UNITS_TO_TEXT_CALL_INDEX, CONCAT_CALL_INDEX,
-            DETACH_LOCAL_CALL_INDEX,
+            CHECKED_INT_FROM_NUMBER_CALL_INDEX, COMPAT_TEXT_TO_UNITS_CALL_INDEX,
+            COMPAT_UNITS_TO_TEXT_CALL_INDEX, CONCAT_CALL_INDEX, DETACH_LOCAL_CALL_INDEX,
             GET_CALL_INDEX, HAS_CALL_INDEX, JSON_DECODE_TYPED_CALL_INDEX,
             JSON_ENCODE_TYPED_CALL_INDEX, LOGICAL_RENDER_CALL_INDEX, MAP_EDIT_CALL_INDEX,
             MAP_NEW_CALL_INDEX, SET_CALL_INDEX,
@@ -1087,6 +1087,26 @@ impl<C> Vm<C> {
                 let text = String::from_utf16_lossy(&units);
                 self.stack.truncate(start);
                 self.stack.push(Value::string(text));
+                Ok(())
+            }
+            COMPAT_TEXT_TO_UNITS_CALL_INDEX => {
+                if let Err(error) = self.require_builtin_arity("__compat_text_to_units", arity, 1)
+                {
+                    return Some(Err(error));
+                }
+                let start = match self.stack.len().checked_sub(1) {
+                    Some(start) => start,
+                    None => return Some(Err(VmError::StackUnderflow)),
+                };
+                let Value::String(text) = self.stack[start].clone() else {
+                    return Some(Err(VmError::TypeMismatch("string")));
+                };
+                let units = text
+                    .encode_utf16()
+                    .map(|unit| Value::Int(i64::from(unit)))
+                    .collect();
+                self.stack.truncate(start);
+                self.stack.push(Value::array(units));
                 Ok(())
             }
             _ => return None,
@@ -1499,6 +1519,96 @@ mod tests {
                 vm.run(),
                 Err(VmError::InvalidCallArity { import, expected: 1, got })
                     if import == "__checked_int_from_number" && got == arity
+            ));
+        }
+    }
+
+    fn text_to_units_program(value: Value) -> Program {
+        let mut code = vec![OpCode::Ldc as u8];
+        code.extend_from_slice(&0u32.to_le_bytes());
+        code.push(OpCode::Call as u8);
+        code.extend_from_slice(
+            &crate::generated_builtin_ids::COMPAT_TEXT_TO_UNITS_CALL_INDEX.to_le_bytes(),
+        );
+        code.push(1);
+        code.push(OpCode::Ret as u8);
+        Program::new(vec![value], code, Vec::new())
+    }
+
+    fn run_text_to_units(value: Value) -> Value {
+        let mut vm = Vm::new(text_to_units_program(value));
+        vm.set_fuel(10_000_000);
+        assert_eq!(vm.run().unwrap(), VmStatus::Halted);
+        vm.stack()
+            .last()
+            .expect("compat text-to-units must return a unit array")
+            .clone()
+    }
+
+    #[test]
+    fn compat_text_to_units_core_dispatch_encodes_bmp_text() {
+        let value = run_text_to_units(Value::string("Hi\u{263A}"));
+        let Value::Array(units) = value else {
+            panic!("compat text-to-units must return an array");
+        };
+        assert_eq!(
+            units.as_ref(),
+            &vec![Value::Int(0x48), Value::Int(0x69), Value::Int(0x263A)]
+        );
+    }
+
+    #[test]
+    fn compat_text_to_units_core_dispatch_encodes_astral_surrogate_pair() {
+        let value = run_text_to_units(Value::string("\u{1F600}"));
+        let Value::Array(units) = value else {
+            panic!("compat text-to-units must return an array");
+        };
+        assert_eq!(
+            units.as_ref(),
+            &vec![Value::Int(0xD83D), Value::Int(0xDE00)]
+        );
+    }
+
+    #[test]
+    fn compat_text_to_units_core_dispatch_encodes_empty_string() {
+        let value = run_text_to_units(Value::string(""));
+        let Value::Array(units) = value else {
+            panic!("compat text-to-units must return an array");
+        };
+        assert!(units.is_empty());
+    }
+
+    #[test]
+    fn compat_text_to_units_core_dispatch_rejects_non_string() {
+        let mut vm = Vm::new(text_to_units_program(Value::Int(0x48)));
+        vm.set_fuel(10_000_000);
+        let error = vm.run().expect_err("non-string must fail");
+        assert_eq!(error, VmError::TypeMismatch("string"));
+    }
+
+    #[test]
+    fn compat_text_to_units_core_dispatch_rejects_invalid_arity() {
+        for (arity, constants) in [
+            (0u8, Vec::new()),
+            (2u8, vec![Value::string("a"), Value::string("b")]),
+        ] {
+            let mut code = Vec::new();
+            for index in 0..u32::from(arity) {
+                code.push(OpCode::Ldc as u8);
+                code.extend_from_slice(&index.to_le_bytes());
+            }
+            code.push(OpCode::Call as u8);
+            code.extend_from_slice(
+                &crate::generated_builtin_ids::COMPAT_TEXT_TO_UNITS_CALL_INDEX.to_le_bytes(),
+            );
+            code.push(arity);
+            code.push(OpCode::Ret as u8);
+            let mut vm = Vm::new(Program::new(constants, code, Vec::new()));
+            vm.set_fuel(10_000_000);
+            assert!(matches!(
+                vm.run(),
+                Err(VmError::InvalidCallArity { import, expected: 1, got })
+                    if import == "__compat_text_to_units" && got == arity
             ));
         }
     }
