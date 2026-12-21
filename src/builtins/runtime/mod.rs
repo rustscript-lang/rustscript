@@ -215,6 +215,8 @@ pub(crate) fn execute_builtin_call(
         }
         BuiltinFunction::CompatUnitsToText => core::builtin_compat_units_to_text(args)
             .map(IntoBuiltinCallOutcome::into_builtin_call_outcome),
+        BuiltinFunction::CompatTextToUnits => core::builtin_compat_text_to_units(args)
+            .map(|units| BuiltinCallOutcome::Return(return_one(Value::array(units)))),
         BuiltinFunction::JsonDecodeTyped => core::builtin_json_decode_typed(vm, args)
             .map(IntoBuiltinCallOutcome::into_builtin_call_outcome),
         BuiltinFunction::JsonEncodeTyped => core::builtin_json_encode_typed(vm, args)
