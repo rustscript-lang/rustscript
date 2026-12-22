@@ -197,6 +197,23 @@ impl Default for CliConfig {
     }
 }
 
+/// Selects how a CLI entry binds a VM's host imports.
+///
+/// The legacy entry keeps the historical schema-less CLI registry and REPL.
+/// The file runner entry binds through the host callback and the full catalog
+/// schemas carried by the compiled program.
+#[derive(Clone, Copy)]
+enum CliHostBinding {
+    Legacy,
+    FileRunner(fn(&mut HostFunctionRegistry) -> vm::VmResult<()>),
+}
+
+impl CliHostBinding {
+    fn is_file_runner(self) -> bool {
+        matches!(self, Self::FileRunner(_))
+    }
+}
+
 pub fn main(runtime: CliRuntime) -> Result<(), Box<dyn std::error::Error>> {
     main_with_services(runtime, CliHostServices::default())
 }
@@ -220,13 +237,49 @@ pub fn run_with_args(
     args: &[String],
     services: &CliHostServices<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_cli_with_args(runtime, args, services, CliHostBinding::Legacy)
+}
+
+/// Runs the file-oriented CLI surface.
+///
+/// The runner never starts the RustScript REPL, requires an explicit source
+/// path for source execution, and binds host imports exactly once through
+/// `register` plus the program's full catalog schemas.
+pub fn main_file_runner(
+    runtime: CliRuntime,
+    register: fn(&mut HostFunctionRegistry) -> vm::VmResult<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_main_with_args(&runtime, &args, CliHostBinding::FileRunner(register))
+}
+
+fn run_main_with_args(
+    runtime: &CliRuntime,
+    args: &[String],
+    host_binding: CliHostBinding,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_cli_with_args(runtime, args, &CliHostServices::default(), host_binding)
+}
+
+fn run_cli_with_args(
+    runtime: &CliRuntime,
+    args: &[String],
+    services: &CliHostServices<'_>,
+    host_binding: CliHostBinding,
+) -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_cli_args(args).map_err(io::Error::other)?;
+    if host_binding.is_file_runner() && cli.repl {
+        return Err(io::Error::other(
+            "file runner mode requires a source path; REPL mode is not available",
+        )
+        .into());
+    }
     if cli.version {
         println!("{}", binary_version_text(runtime.binary_name));
         return Ok(());
     }
     if cli.help {
-        print_usage(runtime.binary_name);
+        print_usage(runtime.binary_name, host_binding.is_file_runner());
         return Ok(());
     }
     let options = services.compile_options((runtime.compile_options)())?;
@@ -253,7 +306,20 @@ pub fn run_with_args(
         return Ok(());
     }
 
-    if let Some(mut vm) = try_new_cli_vm_from_standalone_aot_with_services(&cli, services)? {
+    if host_binding.is_file_runner()
+        && cli.aot_load_path.is_some()
+        && cli.source.is_none()
+        && cli.emit_vmbc_path.is_some()
+    {
+        return Err(io::Error::other(
+            "file runner mode does not support --emit-vmbc with standalone --aot-load",
+        )
+        .into());
+    }
+
+    if let Some(mut vm) =
+        try_new_cli_vm_from_standalone_aot_with_services(&cli, services, host_binding)?
+    {
         if let Some(output_path) = cli.emit_vmbc_path.as_ref() {
             let encoded = encode_program(vm.program())?;
             std::fs::write(output_path, &encoded)?;
@@ -274,9 +340,13 @@ pub fn run_with_args(
         return Ok(());
     }
 
+    if host_binding.is_file_runner() && cli.source.is_none() {
+        return Err(io::Error::other("file runner mode requires an explicit source path").into());
+    }
+
     let source_path = resolve_source_path(cli.source.as_deref(), runtime.default_source)?;
-    // Legacy emit is compilation-only and does not require runtime adapters.
-    if services.legacy
+    // Legacy and file-runner emit are compilation-only and do not require runtime adapters.
+    if (services.legacy || host_binding.is_file_runner())
         && let Some(output_path) = cli.emit_vmbc_path.as_ref()
     {
         let program = load_ordinary_cli_program(&source_path, options)?;
@@ -302,7 +372,7 @@ pub fn run_with_args(
     };
     let recording_program = cli.record_path.as_ref().map(|_| vm.program().clone());
     apply_runtime_flags(&mut vm, &cli)?;
-    services.initialize_vm(&mut vm)?;
+    initialize_cli_vm(&mut vm, services, host_binding)?;
     if let Some(output_path) = cli.emit_vmbc_path.as_ref() {
         let encoded = encode_program(vm.program())?;
         std::fs::write(output_path, &encoded)?;
@@ -369,13 +439,17 @@ fn load_ordinary_cli_program(
 }
 
 #[cfg(test)]
-fn try_new_cli_vm_from_standalone_aot(cli: &CliConfig) -> Result<Option<Vm>, io::Error> {
-    try_new_cli_vm_from_standalone_aot_with_services(cli, &CliHostServices::default())
+fn try_new_cli_vm_from_standalone_aot(
+    cli: &CliConfig,
+    host_binding: CliHostBinding,
+) -> Result<Option<Vm>, io::Error> {
+    try_new_cli_vm_from_standalone_aot_with_services(cli, &CliHostServices::default(), host_binding)
 }
 
 fn try_new_cli_vm_from_standalone_aot_with_services(
     cli: &CliConfig,
     services: &CliHostServices<'_>,
+    host_binding: CliHostBinding,
 ) -> Result<Option<Vm>, io::Error> {
     let Some(path) = cli.aot_load_path.as_deref() else {
         return Ok(None);
@@ -388,7 +462,7 @@ fn try_new_cli_vm_from_standalone_aot_with_services(
         .map_err(io::Error::other)?;
     configure_cli_vm(&mut vm);
     apply_runtime_flags(&mut vm, cli)?;
-    services.initialize_vm(&mut vm)?;
+    initialize_cli_vm(&mut vm, services, host_binding)?;
 
     if let Some(save_path) = cli.aot_save_path.as_deref() {
         vm.save_aot_artifact_to_file(save_path)
@@ -1018,6 +1092,52 @@ fn register_imports(vm: &mut Vm, imports: &[HostImport]) -> Result<(), io::Error
     Ok(())
 }
 
+fn initialize_cli_vm(
+    vm: &mut Vm,
+    services: &CliHostServices<'_>,
+    host_binding: CliHostBinding,
+) -> Result<(), io::Error> {
+    match host_binding {
+        CliHostBinding::Legacy => services.initialize_vm(vm),
+        CliHostBinding::FileRunner(register) => {
+            let imports = vm.program().imports.clone();
+            bind_file_runner_imports(vm, &imports, register)
+        }
+    }
+}
+
+fn bind_file_runner_imports(
+    vm: &mut Vm,
+    imports: &[HostImport],
+    register: fn(&mut HostFunctionRegistry) -> vm::VmResult<()>,
+) -> Result<(), io::Error> {
+    for import in imports {
+        if import.name.starts_with("http::") {
+            return Err(io::Error::other(format!(
+                "host function '{}' requires pd-edge runtime context",
+                import.name,
+            )));
+        }
+    }
+    if imports.is_empty() {
+        return Ok(());
+    }
+
+    let mut registry = HostFunctionRegistry::new();
+    registry.register_static("add_one", 1, add_one_host_function);
+    registry.register_static("echo", 1, echo_host_function);
+    register(&mut registry).map_err(|err| io::Error::other(err.to_string()))?;
+
+    let schemas = vm.program().host_import_schemas().to_vec();
+    let plan = registry
+        .prepare_shared_plan_with_schemas(imports, &schemas)
+        .map_err(|err| io::Error::other(render_vm_error(vm, &err)))?;
+    registry
+        .bind_vm_with_plan(vm, &plan)
+        .map_err(|err| io::Error::other(render_vm_error(vm, &err)))?;
+    Ok(())
+}
+
 fn new_cli_vm(program: Program, cli: &CliConfig) -> Vm {
     let mut vm = Vm::new_with_jit_config(program, cli_jit_config(cli));
     configure_cli_vm(&mut vm);
@@ -1048,40 +1168,101 @@ fn cli_host_registry() -> &'static HostFunctionRegistry {
     })
 }
 
-fn print_usage(binary_name: &str) {
-    println!("features: {}", cli_build_feature_summary());
-    println!();
-    println!("Usage:");
-    println!("  {binary_name}                  (defaults to REPL)");
-    println!("  {binary_name} --version");
-    println!("  {binary_name} [source_path]");
-    println!("  {binary_name} fmt [--check] <source_path>");
-    println!("  {binary_name} --repl");
-    println!("  {binary_name} repl");
-    println!("  {binary_name} --emit-vmbc <output.vmbc> [source_path]");
-    println!("  {binary_name} --disasm-vmbc <input.vmbc> [--show-source]");
-    println!("  {binary_name} --record <output.pdr> [source_path]");
-    println!("  {binary_name} --view-record <input.pdr>");
-    println!("  {binary_name} --debug [--stop-on-entry|--no-stop-on-entry] [source_path]");
-    println!("  {binary_name} --debug --tcp <addr> [source_path]");
-    println!(
-        "  {binary_name} [--aot|--aot-load <artifact.pat>] [--aot-save <artifact.pat>] [--aot-dump] [source_path]"
+fn print_usage(binary_name: &str, file_runner: bool) {
+    print!("{}", usage_text(binary_name, file_runner));
+}
+
+fn usage_text(binary_name: &str, file_runner: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("features: {}\n\n", cli_build_feature_summary()));
+    out.push_str("Usage:\n");
+    if file_runner {
+        out.push_str(&format!("  {binary_name} <source_path>\n"));
+        out.push_str(&format!("  {binary_name} --version\n"));
+        out.push_str(&format!("  {binary_name} fmt [--check] <source_path>\n"));
+        out.push_str(&format!(
+            "  {binary_name} --emit-vmbc <output.vmbc> <source_path>\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} --disasm-vmbc <input.vmbc> [--show-source]\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} --record <output.pdr> <source_path>\n"
+        ));
+        out.push_str(&format!("  {binary_name} --view-record <input.pdr>\n"));
+        out.push_str(&format!(
+            "  {binary_name} --debug [--stop-on-entry|--no-stop-on-entry] <source_path>\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} --debug --tcp <addr> <source_path>\n"
+        ));
+        out.push_str(&format!("  {binary_name} --aot-load <artifact.pat>\n"));
+        out.push_str(&format!(
+            "  {binary_name} [--aot|--aot-save <artifact.pat>] [--aot-dump] <source_path>\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} [--jit-hot-loop <n>] [--jit-dump|--dump-jit] [--jit-dump-no-code] [--emit-vmbc <output.vmbc>] <source_path>\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} [--max-call-depth <n>] [--fuel <n>|--epoch-deadline <n>] [--epoch-check-interval <n>] <source_path>\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} debug [--tcp <addr>] <source_path>\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "  {binary_name}                  (defaults to REPL)\n"
+        ));
+        out.push_str(&format!("  {binary_name} --version\n"));
+        out.push_str(&format!("  {binary_name} [source_path]\n"));
+        out.push_str(&format!("  {binary_name} fmt [--check] <source_path>\n"));
+        out.push_str(&format!("  {binary_name} --repl\n"));
+        out.push_str(&format!("  {binary_name} repl\n"));
+        out.push_str(&format!(
+            "  {binary_name} --emit-vmbc <output.vmbc> [source_path]\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} --disasm-vmbc <input.vmbc> [--show-source]\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} --record <output.pdr> [source_path]\n"
+        ));
+        out.push_str(&format!("  {binary_name} --view-record <input.pdr>\n"));
+        out.push_str(&format!(
+            "  {binary_name} --debug [--stop-on-entry|--no-stop-on-entry] [source_path]\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} --debug --tcp <addr> [source_path]\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} [--aot|--aot-load <artifact.pat>] [--aot-save <artifact.pat>] [--aot-dump] [source_path]\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} [--jit-hot-loop <n>] [--jit-dump|--dump-jit] [--jit-dump-no-code] [--emit-vmbc <output.vmbc>] [source_path]\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} [--max-call-depth <n>] [--fuel <n>|--epoch-deadline <n>] [--epoch-check-interval <n>] [source_path]\n"
+        ));
+        out.push_str(&format!(
+            "  {binary_name} debug [--tcp <addr>] [source_path]\n"
+        ));
+    }
+    out.push('\n');
+    out.push_str("Options:\n");
+    out.push_str("  -V, --version              Show version with git metadata\n");
+    out.push_str("  -h, --help                 Show this help\n");
+    out.push_str(
+        "      --check                In fmt mode, fail if formatting would change the file\n",
     );
-    println!(
-        "  {binary_name} [--jit-hot-loop <n>] [--jit-dump|--dump-jit] [--jit-dump-no-code] [--emit-vmbc <output.vmbc>] [source_path]"
+    out.push_str(
+        "      --max-call-depth <n>   Set the positive script call-frame limit (default: 1024)\n",
     );
-    println!(
-        "  {binary_name} [--max-call-depth <n>] [--fuel <n>|--epoch-deadline <n>] [--epoch-check-interval <n>] [source_path]"
-    );
-    println!("  {binary_name} debug [--tcp <addr>] [source_path]");
-    println!();
-    println!("Options:");
-    println!("  -V, --version              Show version with git metadata");
-    println!("  -h, --help                 Show this help");
-    println!("      --check                In fmt mode, fail if formatting would change the file");
-    println!(
-        "      --max-call-depth <n>   Set the positive script call-frame limit (default: 1024)"
-    );
+    if file_runner {
+        out.push_str(
+            "      --emit-vmbc <path>     Write VMBC; cannot be combined with standalone --aot-load\n",
+        );
+    }
+    out
 }
 
 fn cli_build_features() -> Vec<String> {
@@ -1842,15 +2023,20 @@ fn hex_nibble(value: u8) -> char {
 #[cfg(test)]
 mod tests {
     use crate as vm;
+    use std::cell::Cell;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        CliConfig, parse_cli_args, prepare_aot_for_cli, register_imports,
-        try_new_cli_vm_from_standalone_aot,
+        CliConfig, CliHostBinding, bind_file_runner_imports, parse_cli_args, prepare_aot_for_cli,
+        register_imports, run_main_with_args, try_new_cli_vm_from_standalone_aot, usage_text,
     };
     use vm::{
-        CompileSourceFileOptions, HostImport, OpCode, Program, Value, ValueType, Vm, VmStatus,
+        CallOutcome, CallReturn, CompileSourceFileOptions, HostApiBuilder, HostApiCatalog,
+        HostFunctionRegistry, HostFunctionSchema, HostImport, HostImportSchema, HostParamSchema,
+        HostTypeSchema, OpCode, Program, SourceFlavor, Value, ValueType, Vm, VmError, VmStatus,
     };
 
     fn s(value: &str) -> String {
@@ -2607,6 +2793,864 @@ mod tests {
         assert_eq!(second.bound_function_count(), 2);
     }
 
+    fn schema_catalog() -> Arc<HostApiCatalog> {
+        static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+        Arc::clone(CATALOG.get_or_init(|| {
+            let mut builder = HostApiBuilder::new();
+            builder.function(HostFunctionSchema::with_return(
+                "acme::triple",
+                vec![HostParamSchema::value("value", HostTypeSchema::Int)],
+                HostTypeSchema::Int,
+            ));
+            builder.function(HostFunctionSchema::with_return(
+                "acme::sink",
+                vec![HostParamSchema::value("value", HostTypeSchema::Int)],
+                HostTypeSchema::Unit,
+            ));
+            builder.function(HostFunctionSchema::new("acme::mark", vec![]));
+            Arc::new(builder.build().expect("test catalog must be valid"))
+        }))
+    }
+
+    fn schema_options() -> CompileSourceFileOptions {
+        CompileSourceFileOptions::default().with_host_api_catalog(schema_catalog())
+    }
+
+    fn file_runner_runtime() -> super::CliRuntime {
+        super::CliRuntime {
+            binary_name: "pd-vm-file-runner-test",
+            default_source: "examples/example.rss",
+            compile_options: schema_options,
+        }
+    }
+
+    fn exact_schema(name: &str) -> HostImportSchema {
+        let catalog = schema_catalog();
+        let function = catalog
+            .function(name)
+            .expect("test catalog function should exist");
+        HostImportSchema::from_function(&catalog, function)
+    }
+
+    fn exact_guest_source() -> &'static str {
+        "use acme;\nlet value = acme::triple(14);\nacme::sink(value);\n"
+    }
+
+    fn compile_exact_fixture() -> Program {
+        let compiled = vm::compile_source_with_flavor_and_options(
+            exact_guest_source(),
+            SourceFlavor::RustScript,
+            schema_options(),
+        )
+        .expect("exact catalog fixture should compile");
+        compiled.program.with_local_count(compiled.locals)
+    }
+
+    fn triple_adapter(_vm: &mut Vm, _args: &[Value]) -> Result<CallOutcome, VmError> {
+        Ok(CallOutcome::Return(CallReturn::one(Value::Int(42))))
+    }
+
+    // Register callbacks and host adapters run on the calling test thread.
+    // bind_file_runner_imports calls register directly. The interpreter and
+    // the non-yielding AOT bridge both invoke the adapter inline on the VM
+    // thread. Compilation may hop to a helper thread, but it does not write
+    // these observers, so a thread-local cell isolates parallel libtest
+    // workers without a process-global lock.
+    thread_local! {
+        static SINK_VALUE: Cell<i64> = const { Cell::new(i64::MIN) };
+        static RECORD_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+        static DISPATCH_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+        static MARK_CALLS: Cell<usize> = const { Cell::new(0) };
+        static EMIT_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+        static AOT_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+        static HTTP_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+        static EMPTY_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn observed_sink() -> i64 {
+        SINK_VALUE.with(|cell| cell.get())
+    }
+
+    fn set_observed_sink(value: i64) {
+        SINK_VALUE.with(|cell| cell.set(value));
+    }
+
+    fn observed_count(counter: &'static std::thread::LocalKey<Cell<usize>>) -> usize {
+        counter.with(|cell| cell.get())
+    }
+
+    fn set_observed_count(counter: &'static std::thread::LocalKey<Cell<usize>>, value: usize) {
+        counter.with(|cell| cell.set(value));
+    }
+
+    fn add_observed_count(counter: &'static std::thread::LocalKey<Cell<usize>>) {
+        counter.with(|cell| cell.set(cell.get().wrapping_add(1)));
+    }
+
+    fn sink_adapter(_vm: &mut Vm, args: &[Value]) -> Result<CallOutcome, VmError> {
+        let value = match args.first() {
+            Some(Value::Int(value)) => *value,
+            _ => return Err(VmError::TypeMismatch("int")),
+        };
+        set_observed_sink(value);
+        Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
+    }
+
+    fn register_triple(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        registry.register_exact_static(
+            "acme::triple",
+            1,
+            exact_schema("acme::triple"),
+            triple_adapter,
+        )?;
+        Ok(())
+    }
+
+    fn register_flow_exact(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        register_triple(registry)?;
+        registry.register_exact_static(
+            "acme::sink",
+            1,
+            exact_schema("acme::sink"),
+            sink_adapter,
+        )?;
+        Ok(())
+    }
+
+    fn register_triple_wrong_fingerprint(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        let mut schema = exact_schema("acme::triple");
+        schema.fingerprint =
+            vm::HostApiFingerprint::from_wire(schema.fingerprint.as_u64().wrapping_add(1));
+        registry.register_exact_static("acme::triple", 1, schema, triple_adapter)?;
+        Ok(())
+    }
+
+    fn register_flow_wrong_triple_fingerprint(
+        registry: &mut HostFunctionRegistry,
+    ) -> vm::VmResult<()> {
+        register_triple_wrong_fingerprint(registry)?;
+        registry.register_exact_static(
+            "acme::sink",
+            1,
+            exact_schema("acme::sink"),
+            sink_adapter,
+        )?;
+        Ok(())
+    }
+
+    fn register_for_emit(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        add_observed_count(&EMIT_CALLBACKS);
+        register_triple(registry)
+    }
+
+    fn register_for_aot(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        add_observed_count(&AOT_CALLBACKS);
+        register_flow_exact(registry)
+    }
+
+    fn register_for_record(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        add_observed_count(&RECORD_CALLBACKS);
+        register_flow_exact(registry)
+    }
+
+    fn register_for_http(_registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        add_observed_count(&HTTP_CALLBACKS);
+        Ok(())
+    }
+
+    fn register_for_empty(_registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        add_observed_count(&EMPTY_CALLBACKS);
+        Ok(())
+    }
+
+    fn mark_adapter(_vm: &mut Vm, _args: &[Value]) -> Result<CallOutcome, VmError> {
+        add_observed_count(&MARK_CALLS);
+        Ok(CallOutcome::Return(CallReturn::one(Value::Null)))
+    }
+
+    fn failing_register(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        registry.register_exact_static(
+            "acme::mark",
+            0,
+            exact_schema("acme::mark"),
+            mark_adapter,
+        )?;
+        Err(VmError::HostError("callback refused".to_string()))
+    }
+
+    fn temp_cli_path(stem: &str, extension: &str) -> std::path::PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "pd-vm-file-runner-{stem}-{}-{}.{extension}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct FileRunnerObserverSnapshot {
+        sink: i64,
+        record_callbacks: usize,
+        dispatch_callbacks: usize,
+        mark_calls: usize,
+        emit_callbacks: usize,
+        aot_callbacks: usize,
+        http_callbacks: usize,
+        empty_callbacks: usize,
+    }
+
+    fn publish_file_runner_observers(snapshot: FileRunnerObserverSnapshot) {
+        set_observed_sink(snapshot.sink);
+        set_observed_count(&RECORD_CALLBACKS, snapshot.record_callbacks);
+        set_observed_count(&DISPATCH_CALLBACKS, snapshot.dispatch_callbacks);
+        set_observed_count(&MARK_CALLS, snapshot.mark_calls);
+        set_observed_count(&EMIT_CALLBACKS, snapshot.emit_callbacks);
+        set_observed_count(&AOT_CALLBACKS, snapshot.aot_callbacks);
+        set_observed_count(&HTTP_CALLBACKS, snapshot.http_callbacks);
+        set_observed_count(&EMPTY_CALLBACKS, snapshot.empty_callbacks);
+    }
+
+    fn current_file_runner_observers() -> FileRunnerObserverSnapshot {
+        FileRunnerObserverSnapshot {
+            sink: observed_sink(),
+            record_callbacks: observed_count(&RECORD_CALLBACKS),
+            dispatch_callbacks: observed_count(&DISPATCH_CALLBACKS),
+            mark_calls: observed_count(&MARK_CALLS),
+            emit_callbacks: observed_count(&EMIT_CALLBACKS),
+            aot_callbacks: observed_count(&AOT_CALLBACKS),
+            http_callbacks: observed_count(&HTTP_CALLBACKS),
+            empty_callbacks: observed_count(&EMPTY_CALLBACKS),
+        }
+    }
+
+    #[test]
+    fn file_runner_test_observers_are_isolated_across_parallel_threads() {
+        // Two test threads publish different callback and sink observations,
+        // wait until both writes have happened, then read them back. Each
+        // thread must still see only the observation it published.
+        let barrier = std::sync::Barrier::new(2);
+        let snapshots = [
+            FileRunnerObserverSnapshot {
+                sink: 11,
+                record_callbacks: 3,
+                dispatch_callbacks: 5,
+                mark_calls: 7,
+                emit_callbacks: 9,
+                aot_callbacks: 11,
+                http_callbacks: 13,
+                empty_callbacks: 15,
+            },
+            FileRunnerObserverSnapshot {
+                sink: 22,
+                record_callbacks: 4,
+                dispatch_callbacks: 6,
+                mark_calls: 8,
+                emit_callbacks: 10,
+                aot_callbacks: 12,
+                http_callbacks: 14,
+                empty_callbacks: 16,
+            },
+        ];
+        let observed = std::thread::scope(|scope| {
+            let mut joins = Vec::new();
+            for snapshot in snapshots {
+                let barrier = &barrier;
+                joins.push(scope.spawn(move || {
+                    publish_file_runner_observers(snapshot);
+                    barrier.wait();
+                    current_file_runner_observers()
+                }));
+            }
+            joins
+                .into_iter()
+                .map(|join| join.join().expect("observer thread should finish"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            observed.as_slice(),
+            snapshots.as_slice(),
+            "callback and sink observers must stay isolated across parallel test threads"
+        );
+    }
+
+    #[test]
+    fn file_runner_usage_and_argument_gates() {
+        let runtime = file_runner_runtime();
+        for args in [vec![], vec![s("repl")], vec![s("--repl")]] {
+            let error =
+                run_main_with_args(&runtime, &args, CliHostBinding::FileRunner(register_triple))
+                    .expect_err("file runner must reject a missing source or REPL mode");
+            assert!(
+                error.to_string().contains("requires a source path"),
+                "unexpected file runner gate error: {error}"
+            );
+        }
+
+        let error = run_main_with_args(
+            &runtime,
+            &[
+                s("--aot-load"),
+                s("missing.pat"),
+                s("--emit-vmbc"),
+                s("out.vmbc"),
+            ],
+            CliHostBinding::FileRunner(register_triple),
+        )
+        .expect_err("file runner must reject standalone aot load with emit");
+        assert!(
+            error.to_string().contains("standalone --aot-load"),
+            "unexpected aot/emit gate error: {error}"
+        );
+
+        let usage = usage_text("pd-vm-file-runner-test", true);
+        assert!(
+            !usage.contains("REPL") && !usage.contains("repl"),
+            "file runner help must not advertise REPL: {usage}"
+        );
+        assert!(
+            usage.contains("--emit-vmbc"),
+            "file runner help should list emit mode: {usage}"
+        );
+    }
+
+    #[test]
+    fn file_runner_emit_vmbc_skips_host_callback() {
+        let source_path = temp_cli_path("emit-source", "rss");
+        let output_path = temp_cli_path("emit-output", "vmbc");
+        std::fs::write(&source_path, exact_guest_source()).expect("emit fixture should write");
+        let before = observed_count(&EMIT_CALLBACKS);
+
+        run_main_with_args(
+            &file_runner_runtime(),
+            &[
+                s("--emit-vmbc"),
+                output_path.display().to_string(),
+                source_path.display().to_string(),
+            ],
+            CliHostBinding::FileRunner(register_for_emit),
+        )
+        .expect("source emit should compile without host binding");
+
+        assert_eq!(
+            observed_count(&EMIT_CALLBACKS),
+            before,
+            "source emit must not call the host callback"
+        );
+        let encoded = std::fs::read(&output_path).expect("emit output should read");
+        assert!(!encoded.is_empty(), "emit output should not be empty");
+        let decoded = vm::decode_program(&encoded).expect("emitted vmbc should decode");
+        let expected = [exact_schema("acme::triple"), exact_schema("acme::sink")];
+        assert_eq!(
+            decoded
+                .imports
+                .iter()
+                .map(|import| import.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["acme::triple", "acme::sink"],
+            "emitted vmbc must keep the exact catalog imports"
+        );
+        let schemas = decoded.host_import_schemas();
+        assert_eq!(schemas.len(), expected.len());
+        for (decoded_schema, expected_schema) in schemas.iter().zip(expected.iter()) {
+            let decoded_schema = decoded_schema
+                .as_ref()
+                .expect("emitted import must keep its full schema");
+            assert_eq!(decoded_schema, expected_schema);
+            assert_eq!(
+                decoded_schema.fingerprint, expected_schema.fingerprint,
+                "emitted import {} must keep the catalog fingerprint",
+                expected_schema.name
+            );
+        }
+        std::fs::remove_file(&source_path).expect("emit fixture cleanup");
+        std::fs::remove_file(&output_path).expect("emit output cleanup");
+    }
+
+    fn leaked_path(path: &std::path::Path) -> &'static str {
+        Box::leak(path.display().to_string().into_boxed_str())
+    }
+
+    fn runtime_with_default_source(default_source: &'static str) -> super::CliRuntime {
+        super::CliRuntime {
+            binary_name: "pd-vm-file-runner-test",
+            default_source,
+            compile_options: schema_options,
+        }
+    }
+
+    #[test]
+    fn file_runner_rejects_source_execution_without_explicit_source() {
+        let source_path = temp_cli_path("default-guest", "rss");
+        std::fs::write(&source_path, exact_guest_source()).expect("default guest should write");
+        let runtime = runtime_with_default_source(leaked_path(&source_path));
+
+        let legacy_record = temp_cli_path("legacy-default-record", "pdr");
+        let legacy = run_main_with_args(
+            &runtime,
+            &[s("--record"), legacy_record.display().to_string()],
+            CliHostBinding::Legacy,
+        );
+        let legacy_error =
+            legacy.expect_err("legacy registry cannot bind the exact catalog import");
+        assert!(
+            legacy_error
+                .to_string()
+                .contains("unbound host import 'acme::triple'"),
+            "legacy --record without a source must still fall back to default_source: {legacy_error}"
+        );
+        assert!(
+            !legacy_record.exists(),
+            "legacy bind failure must not write a recording"
+        );
+
+        let record_path = temp_cli_path("rejected-record", "pdr");
+        let emit_path = temp_cli_path("rejected-emit", "vmbc");
+        let aot_save_path = temp_cli_path("rejected-aot", "pat");
+        let modes = [
+            (
+                "--record",
+                vec![s("--record"), record_path.display().to_string()],
+                Some(record_path.clone()),
+            ),
+            (
+                "--emit-vmbc",
+                vec![s("--emit-vmbc"), emit_path.display().to_string()],
+                Some(emit_path.clone()),
+            ),
+            (
+                "--aot-save",
+                vec![s("--aot-save"), aot_save_path.display().to_string()],
+                Some(aot_save_path.clone()),
+            ),
+            ("--fuel", vec![s("--fuel"), s("8")], None),
+            (
+                "--max-call-depth",
+                vec![s("--max-call-depth"), s("4")],
+                None,
+            ),
+        ];
+
+        set_observed_sink(i64::MIN);
+        let callbacks_before = observed_count(&RECORD_CALLBACKS);
+        for (mode, args, artifact) in modes {
+            let result = run_main_with_args(
+                &runtime,
+                &args,
+                CliHostBinding::FileRunner(register_for_record),
+            );
+            let callbacks = observed_count(&RECORD_CALLBACKS);
+            let sink = observed_sink();
+            let artifact_exists = artifact.as_ref().is_some_and(|path| path.exists());
+            assert!(
+                result.is_err()
+                    && callbacks == callbacks_before
+                    && sink == i64::MIN
+                    && !artifact_exists,
+                "file runner {mode} without an explicit source must reject before default guest execution; result={result:?} callbacks={callbacks} sink={sink} artifact={artifact_exists}"
+            );
+            let error = result.expect_err("rejection already checked");
+            assert!(
+                error.to_string().contains("explicit source path"),
+                "unexpected {mode} rejection: {error}"
+            );
+        }
+
+        run_main_with_args(
+            &runtime,
+            &[s("--help")],
+            CliHostBinding::FileRunner(register_for_record),
+        )
+        .expect("file runner help must not require a source path");
+        run_main_with_args(
+            &runtime,
+            &[s("--version")],
+            CliHostBinding::FileRunner(register_for_record),
+        )
+        .expect("file runner version must not require a source path");
+
+        let disasm_program = Program::new(vec![], vec![OpCode::Ret as u8]);
+        let disasm_path = temp_cli_path("disasm-input", "vmbc");
+        std::fs::write(
+            &disasm_path,
+            vm::encode_program(&disasm_program).expect("disasm fixture should encode"),
+        )
+        .expect("disasm fixture should write");
+        run_main_with_args(
+            &runtime,
+            &[s("--disasm-vmbc"), disasm_path.display().to_string()],
+            CliHostBinding::FileRunner(register_for_record),
+        )
+        .expect("file runner disassembly must not require a source path");
+
+        let view_path = temp_cli_path("view-input", "pdr");
+        vm::VmRecording {
+            program: disasm_program,
+            frames: Vec::new(),
+            terminal_status: Some(VmStatus::Halted),
+        }
+        .save_to_file(&view_path)
+        .expect("view-record fixture should write");
+        run_main_with_args(
+            &runtime,
+            &[s("--view-record"), view_path.display().to_string()],
+            CliHostBinding::FileRunner(register_for_record),
+        )
+        .expect("file runner view-record must not require a source path");
+
+        assert_eq!(observed_count(&RECORD_CALLBACKS), callbacks_before);
+        assert_eq!(observed_sink(), i64::MIN);
+        std::fs::remove_file(&source_path).expect("default guest cleanup");
+        std::fs::remove_file(&disasm_path).expect("disasm fixture cleanup");
+        std::fs::remove_file(&view_path).expect("view-record fixture cleanup");
+    }
+
+    fn register_dispatch_fail(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        add_observed_count(&DISPATCH_CALLBACKS);
+        register_flow_exact(registry)?;
+        Err(VmError::HostError("callback refused".to_string()))
+    }
+
+    fn register_dispatch_ok(registry: &mut HostFunctionRegistry) -> vm::VmResult<()> {
+        add_observed_count(&DISPATCH_CALLBACKS);
+        register_flow_exact(registry)
+    }
+
+    #[test]
+    fn file_runner_dispatcher_register_failure_propagates_unchanged() {
+        let source_path = temp_cli_path("dispatch-guest", "rss");
+        std::fs::write(&source_path, exact_guest_source()).expect("dispatch guest should write");
+        let source_arg = source_path.display().to_string();
+        let runtime = file_runner_runtime();
+        set_observed_sink(i64::MIN);
+        set_observed_count(&DISPATCH_CALLBACKS, 0);
+
+        let error = run_main_with_args(
+            &runtime,
+            &[s(&source_arg)],
+            CliHostBinding::FileRunner(register_dispatch_fail),
+        )
+        .expect_err("callback failure must propagate through the file runner");
+        let expected = VmError::HostError("callback refused".to_string()).to_string();
+        assert_eq!(
+            error.to_string(),
+            expected,
+            "callback error must propagate unchanged"
+        );
+        assert_eq!(
+            observed_count(&DISPATCH_CALLBACKS),
+            1,
+            "the file runner must call the register callback exactly once"
+        );
+        assert_eq!(
+            observed_sink(),
+            i64::MIN,
+            "a callback failure must not execute the guest side effect"
+        );
+
+        run_main_with_args(
+            &runtime,
+            &[s(&source_arg)],
+            CliHostBinding::FileRunner(register_dispatch_ok),
+        )
+        .expect("the same guest source must run when register succeeds");
+        assert_eq!(
+            observed_count(&DISPATCH_CALLBACKS),
+            2,
+            "the success control must call register exactly once more"
+        );
+        assert_eq!(
+            observed_sink(),
+            42,
+            "the success control must observe the guest side effect"
+        );
+        std::fs::remove_file(&source_path).expect("dispatch guest cleanup");
+    }
+
+    #[test]
+    fn file_runner_binder_binds_exact_catalog_import_through_register() {
+        let program = compile_exact_fixture();
+        assert_eq!(program.imports.len(), 2);
+        assert!(
+            program.host_import_schemas().iter().all(Option::is_some),
+            "compiled catalog imports should retain their full schemas"
+        );
+        let imports = program.imports.clone();
+
+        let mut legacy_vm = Vm::new(program.clone());
+        let legacy_error = register_imports(&mut legacy_vm, &imports)
+            .expect_err("schema-less legacy binding must not resolve an exact import");
+        assert!(
+            legacy_error
+                .to_string()
+                .contains("unbound host import 'acme::triple'"),
+            "unexpected legacy binding error: {legacy_error}"
+        );
+
+        let mut vm = Vm::new(program);
+        set_observed_sink(i64::MIN);
+        bind_file_runner_imports(&mut vm, &imports, register_flow_exact)
+            .expect("file runner binder should bind the exact registry entries");
+        assert_eq!(
+            vm.run().expect("exact host call should run"),
+            VmStatus::Halted
+        );
+        assert_eq!(
+            observed_sink(),
+            42,
+            "the guest should observe the adapter return value"
+        );
+    }
+
+    #[test]
+    fn file_runner_binder_rejects_schema_less_or_wrong_fingerprint_entries() {
+        let mut schema_less = compile_exact_fixture();
+        schema_less.host_import_schemas.clear();
+        let imports = schema_less.imports.clone();
+        let mut vm = Vm::new(schema_less);
+        let error = bind_file_runner_imports(&mut vm, &imports, register_flow_exact)
+            .expect_err("exact registry entries require the full import schema");
+        assert!(
+            error
+                .to_string()
+                .contains("full schema and fingerprint are required"),
+            "unexpected schema-less error: {error}"
+        );
+
+        let program = compile_exact_fixture();
+        let imports = program.imports.clone();
+        let mut vm = Vm::new(program);
+        let error =
+            bind_file_runner_imports(&mut vm, &imports, register_flow_wrong_triple_fingerprint)
+                .expect_err("a mismatched catalog fingerprint must not bind");
+        assert!(
+            error
+                .to_string()
+                .contains("unbound host import 'acme::triple'"),
+            "unexpected wrong-fingerprint error: {error}"
+        );
+    }
+
+    #[test]
+    fn file_runner_binder_binds_legacy_and_exact_imports_together() {
+        let mut code = vm::BytecodeBuilder::new();
+        code.ldc(0);
+        code.call(0, 1);
+        code.ldc(1);
+        code.call(1, 1);
+        code.ret();
+        let program = Program::with_imports_and_debug(
+            vec![Value::Int(7), Value::Int(14)],
+            code.finish(),
+            vec![
+                HostImport {
+                    name: "echo".to_string(),
+                    arity: 1,
+                    return_type: ValueType::Unknown,
+                },
+                HostImport {
+                    name: "acme::triple".to_string(),
+                    arity: 1,
+                    return_type: ValueType::Int,
+                },
+            ],
+            None,
+        )
+        .with_optional_host_import_schemas(vec![None, Some(exact_schema("acme::triple"))]);
+        let imports = program.imports.clone();
+
+        let mut vm = Vm::new(program);
+        bind_file_runner_imports(&mut vm, &imports, register_triple)
+            .expect("mixed legacy and exact imports should bind");
+        assert_eq!(vm.run().expect("mixed guest should run"), VmStatus::Halted);
+        assert_eq!(vm.stack(), &[Value::Int(7), Value::Int(42)]);
+    }
+
+    #[test]
+    fn file_runner_binder_skips_register_for_empty_imports() {
+        let program = Program::new(
+            vec![Value::Int(2)],
+            vec![OpCode::Ldc as u8, 0, 0, 0, 0, OpCode::Ret as u8],
+        );
+        let mut vm = Vm::new(program);
+        bind_file_runner_imports(&mut vm, &[], register_for_empty)
+            .expect("empty imports should early-return");
+        assert_eq!(
+            observed_count(&EMPTY_CALLBACKS),
+            0,
+            "empty imports must not call the host callback"
+        );
+        assert_eq!(vm.bound_function_count(), 0);
+        assert_eq!(vm.run().expect("guest should run"), VmStatus::Halted);
+        assert_eq!(vm.stack(), &[Value::Int(2)]);
+    }
+
+    #[test]
+    fn file_runner_binder_rejects_http_import_before_register() {
+        let program = Program::with_imports_and_debug(
+            vec![],
+            vec![OpCode::Ret as u8],
+            vec![HostImport {
+                name: "http::get".to_string(),
+                arity: 1,
+                return_type: ValueType::Unknown,
+            }],
+            None,
+        );
+        let imports = program.imports.clone();
+        let mut vm = Vm::new(program);
+        let error = bind_file_runner_imports(&mut vm, &imports, register_for_http)
+            .expect_err("http imports need the pd-edge runtime context");
+        assert!(
+            error
+                .to_string()
+                .contains("requires pd-edge runtime context"),
+            "unexpected http rejection: {error}"
+        );
+        assert_eq!(
+            observed_count(&HTTP_CALLBACKS),
+            0,
+            "http rejection must happen before the host callback"
+        );
+    }
+
+    #[test]
+    fn file_runner_binder_does_not_run_guest_when_register_fails() {
+        let mut code = vm::BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        let program = Program::with_imports_and_debug(
+            vec![],
+            code.finish(),
+            vec![HostImport {
+                name: "acme::mark".to_string(),
+                arity: 0,
+                return_type: ValueType::Unknown,
+            }],
+            None,
+        )
+        .with_host_import_schemas(vec![exact_schema("acme::mark")])
+        .expect("mark schema should align");
+        let imports = program.imports.clone();
+
+        let mut vm = Vm::new(program);
+        let error = bind_file_runner_imports(&mut vm, &imports, failing_register)
+            .expect_err("callback failure must abort binding");
+        assert!(
+            error.to_string().contains("callback refused"),
+            "unexpected callback failure: {error}"
+        );
+        assert_eq!(
+            observed_count(&MARK_CALLS),
+            0,
+            "guest must not execute after a callback failure"
+        );
+    }
+
+    #[cfg(all(
+        feature = "cranelift-jit",
+        any(
+            all(
+                target_arch = "x86_64",
+                any(target_os = "windows", all(unix, not(target_os = "macos")))
+            ),
+            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+        )
+    ))]
+    fn file_runner_standalone_aot_positive_coverage() {
+        let mut builder_vm = Vm::new(compile_exact_fixture());
+        builder_vm
+            .compile_aot()
+            .expect("aot compile should succeed");
+        let artifact = builder_vm
+            .encode_aot_artifact()
+            .expect("aot artifact should encode");
+        let artifact_path = temp_cli_path("standalone-aot", "pat");
+        std::fs::write(&artifact_path, artifact).expect("aot artifact should write");
+
+        run_main_with_args(
+            &file_runner_runtime(),
+            &[s("--aot-load"), artifact_path.display().to_string()],
+            CliHostBinding::FileRunner(register_for_aot),
+        )
+        .expect("standalone aot load should bind and run through the callback");
+
+        assert_eq!(
+            observed_count(&AOT_CALLBACKS),
+            1,
+            "standalone aot load must call the host callback exactly once"
+        );
+        std::fs::remove_file(&artifact_path).expect("aot artifact cleanup");
+    }
+
+    #[test]
+    fn file_runner_standalone_aot_load_binds_through_register() {
+        #[cfg(not(all(
+            feature = "cranelift-jit",
+            any(
+                all(
+                    target_arch = "x86_64",
+                    any(target_os = "windows", all(unix, not(target_os = "macos")))
+                ),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            )
+        )))]
+        {
+            eprintln!(
+                "skip: native AOT positive coverage requires feature cranelift-jit and a supported platform (x86_64 windows or non-macOS unix, or aarch64 linux/macos)"
+            );
+            return;
+        }
+
+        #[cfg(all(
+            feature = "cranelift-jit",
+            any(
+                all(
+                    target_arch = "x86_64",
+                    any(target_os = "windows", all(unix, not(target_os = "macos")))
+                ),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            )
+        ))]
+        file_runner_standalone_aot_positive_coverage();
+    }
+
+    #[test]
+    fn file_runner_record_mode_binds_through_register() {
+        let source_path = temp_cli_path("record-source", "rss");
+        let record_path = temp_cli_path("record-output", "pdr");
+        std::fs::write(
+            &source_path,
+            "use acme;\nlet value = acme::triple(14);\nacme::sink(value);\n",
+        )
+        .expect("record fixture should write");
+
+        run_main_with_args(
+            &file_runner_runtime(),
+            &[
+                s("--record"),
+                record_path.display().to_string(),
+                source_path.display().to_string(),
+            ],
+            CliHostBinding::FileRunner(register_for_record),
+        )
+        .expect("record mode should bind and run through the callback");
+
+        assert_eq!(
+            observed_count(&RECORD_CALLBACKS),
+            1,
+            "record mode must call the host callback exactly once"
+        );
+        assert!(
+            std::fs::metadata(&record_path)
+                .expect("recording should exist")
+                .len()
+                > 0,
+            "recording output should not be empty"
+        );
+        std::fs::remove_file(&source_path).expect("record fixture cleanup");
+        std::fs::remove_file(&record_path).expect("recording cleanup");
+    }
+
     #[test]
     fn parse_cli_defaults() {
         let cfg = parse_cli_args(&[]).expect("parse should succeed");
@@ -3014,7 +4058,7 @@ mod tests {
             aot_load_path: Some(artifact_path.display().to_string()),
             ..CliConfig::default()
         };
-        let mut loaded_vm = try_new_cli_vm_from_standalone_aot(&load_cfg)
+        let mut loaded_vm = try_new_cli_vm_from_standalone_aot(&load_cfg, CliHostBinding::Legacy)
             .expect("standalone load should succeed")
             .expect("standalone load should create a vm");
 
