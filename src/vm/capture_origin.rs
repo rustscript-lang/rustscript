@@ -157,6 +157,56 @@ impl Vm {
             state.frames.clear();
         }
     }
+    /// Whether this VM has compiler-issued capture certification state at all.
+    pub(super) fn has_capture_certification_state(&self) -> bool {
+        self.host.get_module_state::<CaptureState>().is_some()
+    }
+    /// Extends certification for an appended fragment *in place*.
+    ///
+    /// Only the fragment's own `(ip, prototype_id)` creation-site pairs are
+    /// shifted (once) and inserted; existing sites are not rebuilt and the
+    /// state is not re-attached (which would clear live frame records). The
+    /// program identity moves to the merged artifact so `valid_for` stays a
+    /// pure identity check.
+    pub(super) fn extend_capture_certification(
+        &mut self,
+        delta_proto: usize,
+        delta_code: usize,
+        facts: CaptureCertification,
+    ) {
+        let CaptureCertification {
+            prototypes,
+            creation_sites,
+        } = facts;
+        let Some(state) = self.host.get_module_state_mut::<CaptureState>() else {
+            return;
+        };
+        // A revoked certification must not be silently re-enabled by append.
+        if !state.epoch.load(Ordering::Acquire) {
+            return;
+        }
+        let added_facts: usize = prototypes.iter().map(Vec::len).sum();
+        let new_len = delta_proto.saturating_add(prototypes.len());
+        state.facts.prototypes.resize(new_len, Vec::new());
+        for (index, prototype_facts) in prototypes.into_iter().enumerate() {
+            state.facts.prototypes[delta_proto + index] = prototype_facts;
+        }
+        state
+            .facts
+            .prototypes
+            .resize(self.program.callable_prototypes.len(), Vec::new());
+        for (site, prototype_id) in creation_sites {
+            if let Some(site) = site.checked_add(delta_code)
+                && let Some(prototype_id) =
+                    u32::try_from(prototype_id as u64 + delta_proto as u64).ok()
+            {
+                state.sites.insert(site, prototype_id);
+            }
+        }
+        state.capture_facts = state.capture_facts.saturating_add(added_facts);
+        state.program = Arc::downgrade(&self.program);
+        state.native_site = None;
+    }
     pub fn capture_certification_stats(&self) -> Option<CaptureCertificationStats> {
         let state = self.host.get_module_state::<CaptureState>()?;
         Some(CaptureCertificationStats {

@@ -76,8 +76,8 @@ use self::resource::{ResourceHandle, ResourceTable};
 use self::run_context::{InterruptMode, RunContext};
 pub use self::standard_composition::StandardSurfaceComposition;
 pub use crate::bytecode::{
-    CallableTarget, CallableValue, HostImport, MAX_FRAME_LOCAL_COUNT, OpCode, Program, Value,
-    ValueType,
+    AppendError, AppendedProgram, CallableTarget, CallableValue, FragmentBudget, FragmentEntry,
+    HostImport, MAX_FRAME_LOCAL_COUNT, OpCode, Program, RootCallableBinding, Value, ValueType,
 };
 use crate::bytecode::{StableHasher, hash_value};
 pub use crate::host_api::{
@@ -348,12 +348,79 @@ pub struct VmExecutionFrameSnapshot {
     pub prototype_id: Option<u32>,
 }
 
+/// Why a fragment could not be appended or invoked.
+#[derive(Debug)]
+pub enum FragmentError {
+    /// Compilation failed exactly as the production pipeline reports it.
+    Compile(crate::compiler::SourcePathError),
+    /// The append/relocation contract failed.
+    Append(AppendError),
+    /// The VM state does not admit this operation.
+    Frame(VmError),
+}
+
+impl From<crate::compiler::SourcePathError> for FragmentError {
+    fn from(error: crate::compiler::SourcePathError) -> Self {
+        Self::Compile(error)
+    }
+}
+
+impl From<AppendError> for FragmentError {
+    fn from(error: AppendError) -> Self {
+        Self::Append(error)
+    }
+}
+
+impl From<VmError> for FragmentError {
+    fn from(error: VmError) -> Self {
+        Self::Frame(error)
+    }
+}
+
+impl std::fmt::Display for FragmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FragmentError::Compile(error) => error.fmt(f),
+            FragmentError::Append(error) => error.fmt(f),
+            FragmentError::Frame(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for FragmentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FragmentError::Compile(error) => Some(error),
+            FragmentError::Append(error) => Some(error),
+            FragmentError::Frame(error) => Some(error),
+        }
+    }
+}
+
+/// Interpreter state saved across a same-VM fragment invocation. The outer
+/// run is suspended, not unwound: `ip`, the operand stack, the frame list,
+/// host-return/yield slots, call depth and map-iterator frames must all be
+/// restored because the nested loop overwrites them.
+struct FragmentCallBaseline {
+    ip: usize,
+    stack_len: usize,
+    frame_len: usize,
+    host_return: Option<Value>,
+    yield_reason: Option<VmYieldReason>,
+    call_depth: usize,
+    active_local_base: usize,
+    active_operand_stack_base: usize,
+    map_iterators_len: usize,
+}
+
 pub struct Vm {
     program: Arc<Program>,
     pub(crate) engine: Engine,
     pub(crate) instance: Instance,
     pub(crate) run_ctx: RunContext,
     pub(crate) host: HostRuntime,
+    /// Growth guard for appended fragments. Per-VM and caller-settable.
+    fragment_budget: FragmentBudget,
 }
 
 pub(crate) enum ExecOutcome {
@@ -470,6 +537,27 @@ fn compute_program_cache_key(program: &Program) -> u64 {
         for local in &plan.locals {
             local.slot.hash(&mut hasher);
             hash_type_schema(&local.schema, &mut hasher);
+        }
+    }
+    // Fragment appendix records are program identity too: the same code bytes
+    // can carry different entry tables, so backend keys must not alias.
+    program.fragment_entries().len().hash(&mut hasher);
+    for entry in program.fragment_entries() {
+        entry.prototype_id.hash(&mut hasher);
+        entry.prototypes.start.hash(&mut hasher);
+        entry.prototypes.end.hash(&mut hasher);
+        entry.constants.start.hash(&mut hasher);
+        entry.constants.end.hash(&mut hasher);
+        entry.code.start.hash(&mut hasher);
+        entry.code.end.hash(&mut hasher);
+        entry.local_count.hash(&mut hasher);
+        entry.root_callable_bindings.hash(&mut hasher);
+        match &entry.label {
+            Some(label) => {
+                1u8.hash(&mut hasher);
+                label.hash(&mut hasher);
+            }
+            None => 0u8.hash(&mut hasher),
         }
     }
     hasher.finish()
@@ -1280,6 +1368,23 @@ fn validate_frame_allocation_limits(program: &Program) -> VmResult<()> {
     Ok(())
 }
 
+/// Root callable bindings owned by `prototype_id`'s own frame.
+///
+/// Every appended fragment owns a prototype-id range plus the synthetic entry
+/// id immediately after it. That frame set (the entry's own prototypes **and**
+/// the synthetic entry) executes the fragment's shared frame layout, so it sees
+/// only the fragment's relocated bindings; parent prototypes keep the parent's
+/// table. Installing the parent's table into every frame would inject parent
+/// functions into a fragment's slots (and abort wherever frame sizes differ).
+fn root_callable_bindings_for(program: &Program, prototype_id: u32) -> &[RootCallableBinding] {
+    for entry in program.fragment_entries() {
+        if prototype_id == entry.prototype_id || entry.prototypes.contains(&prototype_id) {
+            return &entry.root_callable_bindings;
+        }
+    }
+    &program.root_callable_bindings
+}
+
 impl Vm {
     pub fn new(program: Program) -> Self {
         Self::new_shared_with_jit_config(Arc::new(program), jit::JitConfig::default())
@@ -1315,6 +1420,7 @@ impl Vm {
             instance,
             run_ctx: RunContext::default(),
             host,
+            fragment_budget: FragmentBudget::default(),
         }
     }
 
@@ -1988,6 +2094,7 @@ impl Vm {
         &mut self,
         argc: u8,
         call_site_ip: Option<usize>,
+        inherit_callables: bool,
     ) -> VmResult<ExecOutcome> {
         let operand_count = argc as usize + 1;
         if self.instance.stack.len() < operand_count {
@@ -2010,6 +2117,7 @@ impl Vm {
             operand_stack_base,
             call_site_ip,
             continuation,
+            inherit_callables,
         )
     }
 
@@ -2041,6 +2149,7 @@ impl Vm {
             operand_stack_base,
             Some(call_ip),
             continuation,
+            true,
         )
     }
 
@@ -2062,6 +2171,7 @@ impl Vm {
         operand_stack_base: usize,
         call_site_ip: Option<usize>,
         continuation: FrameContinuation,
+        inherit_callables: bool,
     ) -> VmResult<ExecOutcome> {
         let prototype = self
             .program
@@ -2139,30 +2249,33 @@ impl Vm {
                 let local_count = prototype.frame_local_count;
                 let local_base = self.instance.locals.len();
                 let local_end = checked_frame_end(local_base, local_count)?;
-                let inherited_callables = if let Some(frame) = self.instance.execution_frames.last()
-                {
-                    let frame_end = frame
-                        .local_base
-                        .checked_add(frame.local_count)
-                        .ok_or(VmError::InvalidFrameState("local frame range overflow"))?;
-                    let locals = self
-                        .instance
-                        .locals
-                        .get(frame.local_base..frame_end)
-                        .ok_or(VmError::InvalidFrameState(
-                            "active local frame range is invalid",
-                        ))?;
-                    locals
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, value)| matches!(value, Value::Callable(_)))
-                        .map(|(slot, value)| (slot, value.clone()))
-                        .collect::<Vec<_>>()
+                let inherited_callables = if inherit_callables {
+                    if let Some(frame) = self.instance.execution_frames.last() {
+                        let frame_end = frame
+                            .local_base
+                            .checked_add(frame.local_count)
+                            .ok_or(VmError::InvalidFrameState("local frame range overflow"))?;
+                        let locals = self
+                            .instance
+                            .locals
+                            .get(frame.local_base..frame_end)
+                            .ok_or(VmError::InvalidFrameState(
+                                "active local frame range is invalid",
+                            ))?;
+                        locals
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, value)| matches!(value, Value::Callable(_)))
+                            .map(|(slot, value)| (slot, value.clone()))
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 };
                 self.instance.locals.resize(local_end, Value::Null);
-                for binding in &self.program.root_callable_bindings {
+                for binding in root_callable_bindings_for(&self.program, prototype_id) {
                     let relative = binding.local_slot as usize;
                     if relative >= local_count {
                         return Err(VmError::InvalidFrameState(
@@ -3824,7 +3937,7 @@ impl Vm {
             x if x == OpCode::CallValue as u8 => {
                 let call_ip = self.instance.ip.saturating_sub(1);
                 let argc = self.read_u8()?;
-                return self.execute_call_value(argc, Some(call_ip));
+                return self.execute_call_value(argc, Some(call_ip), true);
             }
             x if x == OpCode::CallScript as u8 => {
                 let call_ip = self.instance.ip.saturating_sub(1);
@@ -4166,7 +4279,7 @@ impl Vm {
         self.instance.stack.push(callable);
         self.instance.stack.extend_from_slice(args);
         self.instance.host_return = None;
-        let outcome = match self.execute_call_value(argc, None) {
+        let outcome = match self.execute_call_value(argc, None, true) {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.abort_host_invocation(stack_base, frame_count);
@@ -4285,10 +4398,362 @@ impl Vm {
             .truncate(self.instance.call_depth.saturating_add(1));
     }
 
+    /// Restores the suspended outer-run state after a fragment invocation or
+    /// its unwind. `abort_host_invocation` does not restore `ip`, so this must
+    /// run on every path that entered a frame.
+    fn restore_fragment_baseline(&mut self, saved: &FragmentCallBaseline) {
+        self.instance.ip = saved.ip;
+        self.instance.stack.truncate(saved.stack_len);
+        self.instance.host_return = saved.host_return.clone();
+        self.instance.last_yield_reason = saved.yield_reason;
+        self.instance.call_depth = saved.call_depth;
+        self.instance.active_local_base_cache = saved.active_local_base;
+        self.instance.active_operand_stack_base_cache = saved.active_operand_stack_base;
+        self.instance
+            .map_iterators
+            .truncate(saved.map_iterators_len);
+    }
+
+    /// The interpreter-only nested driver for a same-VM fragment invocation.
+    ///
+    /// This deliberately is not `run_internal`: that is a run *boundary* (it
+    /// closes map iterators on error and converts fuel/epoch exhaustion into
+    /// `Ok(Yielded)`). A nested entry must keep those errors as errors, so the
+    /// loop below mirrors the interpreter arm and propagates `OutOfFuel` /
+    /// `EpochDeadlineReached` with their original payload.
+    fn run_fragment_nested(&mut self) -> VmResult<VmStatus> {
+        self.ensure_call_bindings()?;
+        self.instance.last_yield_reason = None;
+        if self.run_ctx.epoch_rearm_pending {
+            self.rearm_epoch_after_yield_if_needed();
+        }
+        loop {
+            if self.instance.ip >= self.program.code.len() {
+                return Err(VmError::BytecodeBounds);
+            }
+            if self.interruption_enabled() {
+                // Fuel/epoch ticks stay hard errors here: the enclosing run
+                // observes the reason instead of a collapse to InvalidFrameState.
+                self.charge_interrupt_tick()?;
+            }
+            let opcode = self.read_u8()?;
+            let allow_superinstructions = !self.interruption_enabled();
+            let outcome = self.execute_interpreter_instruction(opcode, allow_superinstructions)?;
+            match outcome {
+                ExecOutcome::Continue => {}
+                ExecOutcome::Halted => {
+                    self.instance.last_yield_reason = None;
+                    return Ok(VmStatus::Halted);
+                }
+                ExecOutcome::Yielded => {
+                    if self.instance.last_yield_reason.is_none() {
+                        self.instance.last_yield_reason = Some(VmYieldReason::Host);
+                    }
+                    return Ok(VmStatus::Yielded);
+                }
+                ExecOutcome::Waiting(op_id) => {
+                    self.instance.last_yield_reason = None;
+                    return Ok(VmStatus::Waiting(op_id));
+                }
+            }
+        }
+    }
+
+    /// Per-VM append budget.
+    pub fn fragment_budget(&self) -> FragmentBudget {
+        self.fragment_budget
+    }
+
+    /// Replaces the per-VM append budget.
+    pub fn set_fragment_budget(&mut self, budget: FragmentBudget) {
+        self.fragment_budget = budget;
+    }
+
+    /// Compiles `source` with the caller's flavor/options and appends it to
+    /// this VM's program. The fragment becomes a zero-arity entry callable.
+    pub fn append_source_fragment(
+        &mut self,
+        source: &str,
+        flavor: crate::compiler::SourceFlavor,
+        options: &crate::compiler::CompileSourceFileOptions,
+        label: Option<&str>,
+    ) -> Result<FragmentEntry, FragmentError> {
+        let compiled =
+            crate::compile_source_with_flavor_and_options(source, flavor, options.clone())?;
+        self.append_compiled_fragment(compiled, label)
+    }
+
+    /// Same, through the capture-certified compiler so the merge can extend
+    /// the VM's existing capture certification.
+    pub fn append_source_fragment_certified(
+        &mut self,
+        source: &str,
+        flavor: crate::compiler::SourceFlavor,
+        options: &crate::compiler::CompileSourceFileOptions,
+        label: Option<&str>,
+    ) -> Result<FragmentEntry, FragmentError> {
+        let certified = crate::compile_source_with_flavor_and_options_with_capture_certification(
+            source,
+            flavor,
+            options.clone(),
+        )?;
+        self.append_certified_compilation(certified, label)
+    }
+
+    /// Appends an already-compiled (uncertified) fragment. Callers that want
+    /// to reuse one fragment across VMs must keep their own `CompiledProgram`
+    /// and pass a fresh compile.
+    pub fn append_compiled_fragment(
+        &mut self,
+        compiled: crate::compiler::CompiledProgram,
+        label: Option<&str>,
+    ) -> Result<FragmentEntry, FragmentError> {
+        let fragment_locals = compiled.locals;
+        let fragment_program = compiled.program;
+        let appended = self.program.append_fragment(
+            fragment_program,
+            fragment_locals,
+            label,
+            &self.fragment_budget,
+        )?;
+        let entry = appended.entry.clone();
+        self.install_appended_program_certified(appended, None)?;
+        Ok(entry)
+    }
+
+    pub(crate) fn append_certified_compilation(
+        &mut self,
+        certified: crate::compiler::CertifiedCompilation,
+        label: Option<&str>,
+    ) -> Result<FragmentEntry, FragmentError> {
+        let (compiled, facts) = certified.into_parts();
+        let fragment_locals = compiled.locals;
+        let fragment_program = compiled.program;
+        let appended = self.program.append_fragment(
+            fragment_program,
+            fragment_locals,
+            label,
+            &self.fragment_budget,
+        )?;
+        let entry = appended.entry.clone();
+        self.install_appended_program_certified(appended, Some(facts))?;
+        Ok(entry)
+    }
+
+    /// Installs the merged program produced by [`Program::append_fragment`].
+    ///
+    /// Append-only numbering means no live frame, local slot or owned callable
+    /// changes meaning, so install is legal both while halted and while a host
+    /// call is dispatching. It never resets the instance or invalidates
+    /// callback registries. Returns the new entry record.
+    pub fn install_appended_program(
+        &mut self,
+        appended: AppendedProgram,
+    ) -> Result<FragmentEntry, FragmentError> {
+        let entry = appended.entry.clone();
+        self.install_appended_program_certified(appended, None)?;
+        Ok(entry)
+    }
+
+    pub(crate) fn install_appended_program_certified(
+        &mut self,
+        appended: AppendedProgram,
+        facts: Option<crate::compiler::capture_certification::CaptureCertification>,
+    ) -> VmResult<()> {
+        let AppendedProgram { program, entry } = appended;
+        validate_frame_allocation_limits(&program)?;
+        if self.instance.shutdown {
+            return Err(VmError::InvalidFrameState("vm is shut down"));
+        }
+        if self.stream_completion_running() {
+            return Err(VmError::InvalidFrameState(
+                "callable stream completion is running",
+            ));
+        }
+        if self.instance.waiting_host_op.is_some() || self.instance.host_stream.is_some() {
+            return Err(VmError::InvalidFrameState(
+                "fragment install requires a non-waiting VM",
+            ));
+        }
+        if self.engine.native_entry_depth > 0 {
+            return Err(VmError::InvalidFrameState(
+                "fragment install inside native execution",
+            ));
+        }
+
+        let delta_proto = entry.prototypes.start as usize;
+        let delta_code = entry.code.start as usize;
+        let merged = Arc::new(program);
+        let old = std::mem::replace(&mut self.program, merged);
+        self.engine.rebind_program(&self.program);
+        // Appended import slots must resolve before the next host call.
+        self.host.resolved_calls_dirty = true;
+
+        if self.has_capture_certification_state() {
+            match facts {
+                Some(facts) => {
+                    self.extend_capture_certification(delta_proto, delta_code, facts);
+                }
+                None => {
+                    // A partly unknown program must not stay trusted.
+                    self.revoke_capture_certification();
+                }
+            }
+        }
+        drop(old);
+        Ok(())
+    }
+
+    /// Creates the owned callable value for an appended entry.
+    pub fn fragment_callable(&mut self, prototype_id: u32) -> VmResult<Value> {
+        let entry = self
+            .program
+            .fragment_entry(prototype_id)
+            .ok_or(VmError::InvalidCallablePrototype(prototype_id))?;
+        let kind = self
+            .program
+            .callable_prototypes
+            .get(entry.prototype_id as usize)
+            .map(|prototype| prototype.kind)
+            .ok_or(VmError::InvalidCallablePrototype(prototype_id))?;
+        let callable = Arc::new(CallableValue {
+            prototype_id,
+            kind,
+            env: None,
+        });
+        callable_maintenance::register(
+            &mut self.instance.owned_callables,
+            &mut self.host.module_state_store,
+            Arc::downgrade(&callable),
+        );
+        Ok(Value::Callable(callable))
+    }
+
+    /// Runs an appended entry on this same VM, re-entrantly from a host call.
+    ///
+    /// The interpreter state of the suspended outer run is saved and restored;
+    /// the fragment frame is a `ReturnToHost` frame (no new frame kind). Fuel
+    /// and epoch share the VM's single meter, and exhaustion is returned as
+    /// the original `VmError` rather than a collapsed frame-state error.
+    pub fn call_fragment_entry(&mut self, prototype_id: u32, args: &[Value]) -> VmResult<Value> {
+        self.ensure_scope_ready()?;
+        if self.instance.shutdown {
+            return Err(VmError::InvalidFrameState("vm is shut down"));
+        }
+        let entry = self
+            .program
+            .fragment_entry(prototype_id)
+            .cloned()
+            .ok_or(VmError::InvalidCallablePrototype(prototype_id))?;
+        if !args.is_empty() {
+            return Err(VmError::CallableArityMismatch {
+                prototype_id,
+                expected: 0,
+                got: args.len().min(u8::MAX as usize) as u8,
+            });
+        }
+        // A halted VM either has no frames (a completed run popped its root)
+        // or exactly the pristine root `Halt` frame (never started / reset).
+        match self.instance.execution_frames.as_slice() {
+            [] => {}
+            [frame]
+                if frame.prototype_id.is_none()
+                    && frame.local_base == 0
+                    && frame.operand_stack_base == 0
+                    && frame.local_count == self.program.local_count => {}
+            _ => {
+                return Err(VmError::InvalidFrameState(
+                    "fragment call requires a halted VM",
+                ));
+            }
+        }
+        if self.instance.waiting_host_op.is_some() || self.instance.host_stream.is_some() {
+            return Err(VmError::InvalidFrameState(
+                "fragment call requires a non-waiting VM",
+            ));
+        }
+        if self.engine.native_entry_depth > 0 {
+            return Err(VmError::InvalidFrameState(
+                "fragment call inside native execution",
+            ));
+        }
+        if self.instance.call_depth >= self.instance.max_script_call_depth {
+            return Err(VmError::CallStackOverflow {
+                limit: self.instance.max_script_call_depth,
+            });
+        }
+
+        let saved = FragmentCallBaseline {
+            ip: self.instance.ip,
+            stack_len: self.instance.stack.len(),
+            frame_len: self.instance.execution_frames.len(),
+            host_return: self.instance.host_return.clone(),
+            yield_reason: self.instance.last_yield_reason,
+            call_depth: self.instance.call_depth,
+            active_local_base: self.instance.active_local_base_cache,
+            active_operand_stack_base: self.instance.active_operand_stack_base_cache,
+            map_iterators_len: self.instance.map_iterators.len(),
+        };
+        let stack_base = saved.stack_len;
+        let frame_base = saved.frame_len;
+
+        let callable = match self.fragment_callable(prototype_id) {
+            Ok(callable) => callable,
+            Err(error) => {
+                self.restore_fragment_baseline(&saved);
+                return Err(error);
+            }
+        };
+        self.instance.stack.push(callable);
+        self.instance.host_return = None;
+        // The entry frame is global-scope: it must not inherit caller locals.
+        let outcome = match self.execute_call_value(0, None, false) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.abort_host_invocation(stack_base, frame_base);
+                self.restore_fragment_baseline(&saved);
+                return Err(error);
+            }
+        };
+        if !matches!(outcome, ExecOutcome::Continue) {
+            self.abort_host_invocation(stack_base, frame_base);
+            self.restore_fragment_baseline(&saved);
+            return Err(VmError::InvalidFrameState(
+                "re-entrant fragment did not enter its frame",
+            ));
+        }
+        if let Some(frame) = self.instance.execution_frames.last_mut() {
+            frame.continuation = FrameContinuation::ReturnToHost;
+        }
+
+        let run_result = self.run_fragment_nested();
+        let frames_at_baseline = self.instance.execution_frames.len() == frame_base;
+        match run_result {
+            Ok(VmStatus::Halted) if frames_at_baseline => {
+                let value = self.instance.host_return.take().unwrap_or(Value::Null);
+                self.instance.stack.truncate(stack_base);
+                self.restore_fragment_baseline(&saved);
+                let _ = entry;
+                Ok(value)
+            }
+            Ok(_) => {
+                self.abort_host_invocation(stack_base, frame_base);
+                self.restore_fragment_baseline(&saved);
+                Err(VmError::InvalidFrameState(
+                    "re-entrant fragment did not complete",
+                ))
+            }
+            Err(error) => {
+                self.abort_host_invocation(stack_base, frame_base);
+                self.restore_fragment_baseline(&saved);
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) fn take_invocation_result(&mut self) -> Option<Value> {
         self.instance.host_return.take()
     }
-
     /// Takes the next result from the callback completion queue. If no queued
     /// callback result exists, this also retains the legacy fallback to the
     /// current host return slot. Unresolved callback ownership retains both

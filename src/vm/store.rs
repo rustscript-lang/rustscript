@@ -391,7 +391,7 @@ impl<Args: VmScriptArgs, Ret: VmScriptValue> ScriptCallback<Args, Ret> {
         // This is the same frame-entry seam as Vm::start_callable. The narrow
         // RSS-only hook separates rejection from execution without guessing
         // from errors or closing guest-owned entries after execution starts.
-        if let Err(error) = context.vm.execute_call_value(argc, None) {
+        if let Err(error) = context.vm.execute_call_value(argc, None, true) {
             context.vm.abort_host_invocation(stack_base, frame_count);
             return Err(context.rollback(error));
         }

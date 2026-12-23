@@ -51,6 +51,9 @@ pub enum WireError {
     UnsupportedConstantType(&'static str),
     LengthTooLarge(&'static str, usize),
     InvalidRetCleanup(&'static str),
+    /// A program carrying in-process fragment appendix records cannot be
+    /// serialized: the merged id space is VM-local, not a wire artifact.
+    FragmentProgramNotSerializable,
     TrailingBytes,
 }
 
@@ -99,6 +102,10 @@ impl std::fmt::Display for WireError {
             WireError::InvalidRetCleanup(reason) => {
                 write!(f, "invalid ret cleanup: {reason}")
             }
+            WireError::FragmentProgramNotSerializable => write!(
+                f,
+                "program with appended fragments is in-process only and cannot be encoded"
+            ),
             WireError::TrailingBytes => write!(f, "trailing bytes after program payload"),
         }
     }
@@ -660,6 +667,12 @@ fn substitute_cleanup_schema(
 }
 
 pub fn encode_program(program: &Program) -> Result<Vec<u8>, WireError> {
+    // Fragment entry records describe a VM-local merged id space; silently
+    // dropping them would produce a program that no longer matches its own
+    // prototypes, so encoding fails closed instead.
+    if !program.fragment_entries().is_empty() {
+        return Err(WireError::FragmentProgramNotSerializable);
+    }
     let mut out = Vec::new();
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION_V14.to_le_bytes());
@@ -2246,6 +2259,7 @@ fn schema_codec_from_wire(err: WireError) -> SchemaCodecError {
         | WireError::InvalidHostParamPassing(_)
         | WireError::InvalidHostResourceKey
         | WireError::HostSchemaImportMismatch
+        | WireError::FragmentProgramNotSerializable
         | WireError::InvalidHostSchemaComplexity(_)
         | WireError::StringTooLong(_)
         | WireError::CodeTooLong(_)
