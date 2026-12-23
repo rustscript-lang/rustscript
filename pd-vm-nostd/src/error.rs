@@ -85,7 +85,7 @@ impl fmt::Display for VmError {
                 got,
             } => write!(
                 f,
-                "invalid call arity for {import}: expected {expected}, got {got}",
+                "invalid call arity for import '{import}': expected {expected}, got {got}",
             ),
             Self::UnboundImport(name) => write!(f, "unbound host import: {name}"),
             Self::HostCallsUnavailable(index) => {

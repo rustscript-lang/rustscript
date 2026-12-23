@@ -1132,8 +1132,8 @@ fn lower_aot_ssa_inst(
         AotSsaInstKind::IntAdd { lhs, rhs } => b.ins().iadd(values[lhs], values[rhs]),
         AotSsaInstKind::TaggedNumberSub { lhs, rhs }
         | AotSsaInstKind::TaggedNumberMul { lhs, rhs } => {
-            let lhs = aot_box_numeric_operand(b, ctx, values[lhs], value_reprs[lhs])?;
-            let rhs = aot_box_numeric_operand(b, ctx, values[rhs], value_reprs[rhs])?;
+            let lhs = aot_box_scalar_operand(b, ctx, values[lhs], value_reprs[lhs])?;
+            let rhs = aot_box_scalar_operand(b, ctx, values[rhs], value_reprs[rhs])?;
             aot_lower_tagged_number_arithmetic(
                 b,
                 ctx,
@@ -1167,6 +1167,10 @@ fn lower_aot_ssa_inst(
             },
             true,
         ),
+        AotSsaInstKind::ShlGuard { stack, locals } => {
+            aot_lower_shl_guard(b, ctx, inst.ip, stack, locals, values)?;
+            b.ins().iconst(types::I8, 0)
+        }
         AotSsaInstKind::IntShl { lhs, rhs } => b.ins().ishl(values[lhs], values[rhs]),
         AotSsaInstKind::IntShr { lhs, rhs } => b.ins().sshr(values[lhs], values[rhs]),
         AotSsaInstKind::IntLshr { lhs, rhs } => b.ins().ushr(values[lhs], values[rhs]),
@@ -1226,8 +1230,8 @@ fn lower_aot_ssa_inst(
         }
         AotSsaInstKind::TaggedNumberCmpLt { lhs, rhs }
         | AotSsaInstKind::TaggedNumberCmpGt { lhs, rhs } => {
-            let lhs = aot_box_numeric_operand(b, ctx, values[lhs], value_reprs[lhs])?;
-            let rhs = aot_box_numeric_operand(b, ctx, values[rhs], value_reprs[rhs])?;
+            let lhs = aot_box_scalar_operand(b, ctx, values[lhs], value_reprs[lhs])?;
+            let rhs = aot_box_scalar_operand(b, ctx, values[rhs], value_reprs[rhs])?;
             aot_lower_tagged_number_compare(
                 b,
                 ctx,
@@ -1239,15 +1243,19 @@ fn lower_aot_ssa_inst(
                 matches!(inst.kind, AotSsaInstKind::TaggedNumberCmpLt { .. }),
             )?
         }
-        AotSsaInstKind::TaggedCmpEq { lhs, rhs } => aot_lower_tagged_eq(
-            b,
-            ctx,
-            AotBinaryOp {
-                ip: inst.ip,
-                lhs: values[lhs],
-                rhs: values[rhs],
-            },
-        )?,
+        AotSsaInstKind::TaggedCmpEq { lhs, rhs } => {
+            let lhs = aot_box_scalar_operand(b, ctx, values[lhs], value_reprs[lhs])?;
+            let rhs = aot_box_scalar_operand(b, ctx, values[rhs], value_reprs[rhs])?;
+            aot_lower_tagged_eq(
+                b,
+                ctx,
+                AotBinaryOp {
+                    ip: inst.ip,
+                    lhs,
+                    rhs,
+                },
+            )?
+        }
         AotSsaInstKind::StringCmpEq { lhs, rhs } => aot_lower_tagged_bytes_eq(
             b,
             ctx,
@@ -1964,6 +1972,82 @@ fn aot_lower_tagged_to_bool(
 }
 
 #[cfg(feature = "cranelift-jit")]
+fn aot_lower_shl_guard(
+    b: &mut FunctionBuilder,
+    ctx: AotLowerCtx<'_>,
+    ip: usize,
+    stack: &[AotSsaMaterialization],
+    locals: &[AotSsaMaterialization],
+    values: &HashMap<AotSsaValueId, cranelift_codegen::ir::Value>,
+) -> Result<(), AotCompileError> {
+    let [.., lhs, rhs] = stack else {
+        return Err(AotCompileError::Codegen(
+            "Shl guard needs two operands".into(),
+        ));
+    };
+    let error = b.create_block();
+    b.set_cold_block(error);
+    let layout = ctx.layout.value;
+    let check = |b: &mut FunctionBuilder, cond| {
+        let ok = b.create_block();
+        b.ins().brif(cond, ok, &[], error, &[]);
+        b.switch_to_block(ok);
+    };
+    let check_int_tag = |b: &mut FunctionBuilder, value| {
+        let tag = ssa_load_tag_i32(b, layout, value);
+        let is_int = b
+            .ins()
+            .icmp_imm(IntCC::Equal, tag, i64::from(layout.int_tag));
+        check(b, is_int);
+    };
+    let count = match rhs {
+        AotSsaMaterialization::BoxInt(id) => values[id],
+        AotSsaMaterialization::Value(id) => {
+            let value = values[id];
+            check_int_tag(b, value);
+            b.ins().load(
+                types::I64,
+                MemFlags::new(),
+                value,
+                layout.int_payload_offset,
+            )
+        }
+        _ => {
+            return Err(AotCompileError::Codegen(
+                "Shl guard needs an integer count".into(),
+            ));
+        }
+    };
+    let valid_count = b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, count, 63);
+    check(b, valid_count);
+    if let AotSsaMaterialization::Value(id) = lhs {
+        check_int_tag(b, values[id]);
+    }
+
+    let ok = b.current_block().expect("Shl guard continuation");
+    b.switch_to_block(error);
+    // Only invalid operands take this exit. Resume at Shl with its original
+    // operands so the interpreter reports the exact error in operand-pop order.
+    materialize_state_to_vm(
+        b,
+        ctx.vm_ptr,
+        ctx.exit_block,
+        ctx.pointer_type,
+        ctx.layout,
+        ctx.helper_refs,
+        ctx.helper_addrs,
+        stack,
+        locals,
+        values,
+        ip,
+    )?;
+    let status = b.ins().iconst(types::I32, i64::from(STATUS_TRACE_EXIT));
+    jump_with_status(b, ctx.exit_block, status);
+    b.switch_to_block(ok);
+    Ok(())
+}
+
+#[cfg(feature = "cranelift-jit")]
 fn aot_lower_tagged_to_int(
     b: &mut FunctionBuilder,
     ctx: AotLowerCtx<'_>,
@@ -2285,7 +2369,7 @@ fn aot_lower_int_divrem(
 }
 
 #[cfg(feature = "cranelift-jit")]
-fn aot_box_numeric_operand(
+fn aot_box_scalar_operand(
     b: &mut FunctionBuilder,
     ctx: AotLowerCtx<'_>,
     value: cranelift_codegen::ir::Value,
@@ -2298,9 +2382,10 @@ fn aot_box_numeric_operand(
     match repr {
         AotSsaValueRepr::I64 => ssa_store_int_in_value(b, ctx.layout.value, slot, value),
         AotSsaValueRepr::F64 => ssa_store_float_in_value(b, ctx.layout.value, slot, value),
+        AotSsaValueRepr::Bool => ssa_store_bool_in_value(b, ctx.layout.value, slot, value),
         _ => {
             return Err(AotCompileError::Codegen(
-                "non-numeric operand representation".into(),
+                "non-scalar operand representation".into(),
             ));
         }
     }

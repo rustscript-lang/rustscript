@@ -199,6 +199,250 @@ fn dynamic_program(op: &str) -> Program {
     Program::new(vec![], code.finish()).with_local_count(2)
 }
 
+fn binary_program(
+    [lhs, rhs]: [Option<Value>; 2],
+    emit: impl FnOnce(&mut BytecodeBuilder),
+) -> Program {
+    let mut code = BytecodeBuilder::new();
+    let mut constants = Vec::new();
+    for (index, operand) in [lhs, rhs].into_iter().enumerate() {
+        if let Some(operand) = operand {
+            code.ldc(constants.len() as u32);
+            constants.push(operand);
+        } else {
+            code.ldloc(index as u8);
+        }
+    }
+    emit(&mut code);
+    code.ret();
+    Program::new(constants, code.finish()).with_local_count(2)
+}
+
+fn binary_machine(program: Program, lhs: Value, rhs: Value, native: bool) -> Vm {
+    let mut machine = Vm::new_with_jit_config(
+        program,
+        JitConfig {
+            enabled: false,
+            ..JitConfig::default()
+        },
+    );
+    machine.set_fuel(100_000);
+    machine.set_local(0, lhs).unwrap();
+    machine.set_local(1, rhs).unwrap();
+    if native {
+        machine
+            .compile_aot()
+            .expect("compile tagged operands natively");
+        assert_ssa(&machine);
+    }
+    machine
+}
+
+#[test]
+fn shl_with_tagged_operands_preserves_full_width_and_wraps() {
+    for (lhs, rhs, expected) in [
+        (1, 0, 1),
+        (1, 63, i64::MIN),
+        (2, 63, 0),
+        (16, 2, 64),
+        (-3, 1, -6),
+        (9_007_199_254_740_993, 1, 18_014_398_509_481_986),
+    ] {
+        for (lhs_const, rhs_const) in [(None, Some(rhs)), (Some(lhs), None), (None, None)] {
+            let operands = [lhs_const.map(Value::Int), rhs_const.map(Value::Int)];
+            for native in [false, true] {
+                let mut machine = binary_machine(
+                    binary_program(operands.clone(), |code| {
+                        code.shl();
+                    }),
+                    Value::Int(lhs),
+                    Value::Int(rhs),
+                    native,
+                );
+                assert_eq!(machine.run().unwrap(), VmStatus::Halted);
+                assert_eq!(machine.stack(), &[Value::Int(expected)]);
+                assert_eq!(machine.aot_exec_count(), u64::from(native));
+                assert!(
+                    !machine.aot_interpreter_boundary_hit(),
+                    "{lhs} << {rhs}, constants={operands:?}, native={native}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shl_rejects_invalid_counts_and_tags_in_vm_order() {
+    for (lhs, rhs, expected) in [
+        (Value::Int(1), Value::Int(-1), VmError::InvalidShift(-1)),
+        (Value::Int(1), Value::Int(64), VmError::InvalidShift(64)),
+        (
+            Value::Int(1),
+            Value::Int(1 << 32),
+            VmError::InvalidShift(1 << 32),
+        ),
+        (
+            Value::Int(1),
+            Value::Float(1.0),
+            VmError::TypeMismatch("int"),
+        ),
+        (
+            Value::Bool(true),
+            Value::Int(1),
+            VmError::TypeMismatch("int"),
+        ),
+        (Value::Bool(true), Value::Int(64), VmError::InvalidShift(64)),
+    ] {
+        let int_constant = |value: &Value| match value {
+            Value::Int(value) => Some(*value),
+            _ => None,
+        };
+        let lhs_const = int_constant(&lhs);
+        let rhs_const = int_constant(&rhs);
+        for (lhs_const, rhs_const) in [(None, None), (lhs_const, rhs_const)] {
+            let operands = [lhs_const.map(Value::Int), rhs_const.map(Value::Int)];
+            for native in [false, true] {
+                let mut machine = binary_machine(
+                    binary_program(operands.clone(), |code| {
+                        code.shl();
+                    }),
+                    lhs.clone(),
+                    rhs.clone(),
+                    native,
+                );
+                let actual = machine.run().unwrap_err();
+                match (&actual, &expected) {
+                    (VmError::InvalidShift(actual), VmError::InvalidShift(expected)) => {
+                        assert_eq!(actual, expected);
+                    }
+                    (VmError::TypeMismatch("int"), VmError::TypeMismatch("int")) => {}
+                    _ => panic!("{lhs:?} << {rhs:?}: expected {expected:?}, got {actual:?}"),
+                }
+                assert_eq!(machine.aot_exec_count(), u64::from(native));
+                // The native guard intentionally hands invalid shifts back to the interpreter.
+                assert_eq!(machine.aot_interpreter_boundary_hit(), native);
+            }
+        }
+    }
+}
+
+#[test]
+fn ceq_with_tagged_operands_preserves_value_equality() {
+    for (tagged, scalar, expected) in [
+        (Value::Int(2), 2.0, false),
+        (Value::Float(2.0), 2.0, true),
+        (Value::Float(2.0), 3.0, false),
+        (Value::Float(0.0), -0.0, true),
+        (Value::Float(f64::NAN), f64::NAN, false),
+        (
+            Value::Int(9_007_199_254_740_993),
+            9_007_199_254_740_992.0,
+            false,
+        ),
+    ] {
+        for (operands, lhs, rhs) in [
+            (
+                [None, Some(Value::Float(scalar))],
+                tagged.clone(),
+                Value::Null,
+            ),
+            (
+                [Some(Value::Float(scalar)), None],
+                Value::Null,
+                tagged.clone(),
+            ),
+            ([None, None], tagged, Value::Float(scalar)),
+        ] {
+            for native in [false, true] {
+                let program = binary_program(operands.clone(), |code| {
+                    code.ceq();
+                });
+                let mut machine = binary_machine(program, lhs.clone(), rhs.clone(), native);
+                assert_eq!(machine.run().unwrap(), VmStatus::Halted);
+                assert_eq!(
+                    machine.stack(),
+                    &[Value::Bool(expected)],
+                    "{lhs:?}, {rhs:?}, scalar={scalar:?}"
+                );
+                assert_eq!(machine.aot_exec_count(), u64::from(native));
+                assert!(
+                    !machine.aot_interpreter_boundary_hit(),
+                    "{lhs:?} == {rhs:?}, constants={operands:?}, native={native}"
+                );
+            }
+        }
+    }
+}
+
+fn assert_ceq(operands: [Option<Value>; 2], locals: [Value; 2], expected: bool) {
+    for native in [false, true] {
+        let program = binary_program(operands.clone(), |code| {
+            code.ceq();
+        });
+        let mut machine = binary_machine(program, locals[0].clone(), locals[1].clone(), native);
+        assert_eq!(machine.run().unwrap(), VmStatus::Halted);
+        assert_eq!(
+            machine.stack(),
+            &[Value::Bool(expected)],
+            "constants={operands:?}, locals={locals:?}, native={native}"
+        );
+        assert_eq!(machine.aot_exec_count(), u64::from(native));
+        assert!(!machine.aot_interpreter_boundary_hit());
+    }
+}
+
+#[test]
+fn ceq_with_tagged_and_scalar_int_preserves_value_equality() {
+    const WIDE: i64 = 9_007_199_254_740_993;
+    for (tagged, scalar, expected) in [
+        (Value::Int(WIDE), Value::Int(WIDE), true),
+        (Value::Int(WIDE - 1), Value::Int(WIDE), false),
+        (Value::Float(1.0), Value::Int(1), false),
+        (Value::Bool(true), Value::Int(1), false),
+    ] {
+        assert_ceq(
+            [None, Some(scalar.clone())],
+            [tagged.clone(), Value::Null],
+            expected,
+        );
+        assert_ceq([Some(scalar), None], [Value::Null, tagged], expected);
+    }
+}
+
+#[test]
+fn ceq_with_tagged_and_scalar_bool_preserves_value_equality() {
+    for (tagged, scalar, expected) in [
+        (Value::Bool(true), Value::Bool(true), true),
+        (Value::Bool(false), Value::Bool(false), true),
+        (Value::Bool(false), Value::Bool(true), false),
+        (Value::Int(1), Value::Bool(true), false),
+        (Value::Null, Value::Bool(false), false),
+    ] {
+        assert_ceq(
+            [None, Some(scalar.clone())],
+            [tagged.clone(), Value::Null],
+            expected,
+        );
+        assert_ceq([Some(scalar), None], [Value::Null, tagged], expected);
+    }
+}
+
+#[test]
+fn ceq_with_mixed_scalar_types_does_not_coerce_values() {
+    for (lhs, rhs) in [
+        (Value::Int(1), Value::Float(1.0)),
+        (Value::Bool(true), Value::Int(1)),
+        (Value::Bool(true), Value::Float(1.0)),
+    ] {
+        assert_ceq(
+            [Some(lhs.clone()), Some(rhs.clone())],
+            [Value::Null, Value::Null],
+            false,
+        );
+        assert_ceq([Some(rhs), Some(lhs)], [Value::Null, Value::Null], false);
+    }
+}
+
 #[test]
 fn invalid_dynamic_tags_reject_safely_at_the_numeric_instruction() {
     for op in ["less", "greater", "subtract", "multiply"] {
@@ -447,4 +691,156 @@ fn number_parameter_relational_comparison_is_native() {
         "fn below(n: number) -> bool { n < 2 } below(1);",
         &[Value::Bool(true)],
     );
+}
+
+const CHECKED_INT_BUILTIN: &str = "__checked_int_from_number";
+
+fn checked_int_call_index() -> u16 {
+    vm::BUILTIN_CATALOG
+        .iter()
+        .find(|builtin| builtin.name() == CHECKED_INT_BUILTIN)
+        .expect("the checked number-to-int builtin must be catalogued")
+        .call_index()
+}
+
+fn checked_int_program(value: Value) -> Program {
+    let mut code = BytecodeBuilder::new();
+    code.ldc(0);
+    code.call(checked_int_call_index(), 1);
+    code.ret();
+    Program::new(vec![value], code.finish())
+}
+
+fn checked_int_machine(program: Program) -> Vm {
+    let mut machine = Vm::new_with_jit_config(
+        program,
+        JitConfig {
+            enabled: false,
+            hot_loop_threshold: 1,
+            max_trace_len: 512,
+        },
+    );
+    machine.set_fuel(10_000_000);
+    machine
+}
+
+#[test]
+fn checked_int_from_number_direct_and_loaded_bytecode_preserve_tagged_int() {
+    let expected = Value::Int((1_i64 << 53) + 1);
+    let program = checked_int_program(expected.clone());
+
+    let mut direct = checked_int_machine(program.clone());
+    assert_eq!(direct.run().unwrap(), VmStatus::Halted);
+    assert_eq!(direct.stack(), std::slice::from_ref(&expected));
+    assert_eq!(
+        direct.aot_exec_count(),
+        0,
+        "the reference path is the interpreter"
+    );
+    direct
+        .reset_for_reuse()
+        .expect("the direct reference VM must reset for reuse");
+    assert_eq!(direct.host_context().resource_count(), 0);
+
+    let encoded = vm::encode_program(&program).expect("checked int program must encode");
+    let decoded = vm::decode_program(&encoded).expect("checked int program must decode");
+    let mut loaded = checked_int_machine(decoded);
+    assert_eq!(loaded.run().unwrap(), VmStatus::Halted);
+    assert_eq!(loaded.stack(), std::slice::from_ref(&expected));
+    loaded
+        .reset_for_reuse()
+        .expect("the loaded reference VM must reset for reuse");
+    assert_eq!(loaded.host_context().resource_count(), 0);
+}
+
+#[test]
+fn checked_int_from_number_generic_native_parity_preserves_tagged_int() {
+    for (value, expected) in [
+        (Value::Int((1_i64 << 53) + 1), Value::Int((1_i64 << 53) + 1)),
+        (Value::Int(i64::MAX), Value::Int(i64::MAX)),
+        (Value::Float(42.0), Value::Int(42)),
+    ] {
+        let program = checked_int_program(value);
+
+        let mut reference = checked_int_machine(program.clone());
+        assert_eq!(reference.run().unwrap(), VmStatus::Halted);
+        assert_eq!(reference.stack(), std::slice::from_ref(&expected));
+        assert_eq!(reference.aot_exec_count(), 0);
+        reference
+            .reset_for_reuse()
+            .expect("the reference VM must reset for reuse");
+        assert_eq!(reference.host_context().resource_count(), 0);
+
+        let mut native = checked_int_machine(program);
+        native
+            .compile_aot()
+            .expect("a generic builtin call must lower to a native call boundary");
+        assert_ssa(&native);
+        assert_eq!(native.run().unwrap(), VmStatus::Halted);
+        assert_eq!(native.stack(), std::slice::from_ref(&expected));
+        assert!(
+            native.aot_exec_count() > 0,
+            "the native call boundary must actually execute"
+        );
+        native
+            .reset_for_reuse()
+            .expect("the native VM must reset for reuse");
+        assert_eq!(native.host_context().resource_count(), 0);
+    }
+}
+
+#[test]
+fn checked_int_from_number_native_boundary_reports_the_assert_failure() {
+    // i64::MAX as f64 rounds up to 2^63, which is outside the checked domain.
+    let program = checked_int_program(Value::Float(i64::MAX as f64));
+
+    let mut reference = checked_int_machine(program.clone());
+    let reference_error = reference
+        .run()
+        .expect_err("2^63 is not a representable i64");
+    assert!(
+        matches!(
+            reference_error,
+            VmError::HostError(ref message) if message == "assertion failed"
+        ),
+        "{reference_error:?}"
+    );
+    reference
+        .reset_for_reuse()
+        .expect("the failing reference VM must reset for reuse");
+    assert_eq!(reference.host_context().resource_count(), 0);
+
+    let mut native = checked_int_machine(program);
+    native
+        .compile_aot()
+        .expect("a generic builtin call must lower to a native call boundary");
+    assert_ssa(&native);
+    let native_error = native
+        .run()
+        .expect_err("the native boundary must fail rather than succeed");
+    assert!(
+        format!("{native_error}").contains("assertion failed"),
+        "the native boundary must preserve the host error: {native_error:?}"
+    );
+    assert!(
+        native.aot_exec_count() > 0,
+        "the native call boundary must actually execute before failing"
+    );
+    native
+        .reset_for_reuse()
+        .expect("the failing native VM must reset for reuse");
+    assert_eq!(native.host_context().resource_count(), 0);
+}
+
+#[test]
+fn checked_int_from_number_rejects_non_number_through_vm() {
+    let mut machine = checked_int_machine(checked_int_program(Value::Bool(true)));
+    assert!(matches!(
+        machine.run(),
+        Err(VmError::TypeMismatch("number"))
+    ));
+    machine
+        .reset_for_reuse()
+        .expect("the rejected VM must reset");
+    assert_eq!(machine.host_context().resource_count(), 0);
 }

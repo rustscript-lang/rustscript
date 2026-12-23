@@ -202,6 +202,10 @@ pub(crate) enum AotSsaInstKind {
         lhs: AotSsaValueId,
         rhs: AotSsaValueId,
     },
+    ShlGuard {
+        stack: Vec<AotSsaMaterialization>,
+        locals: Vec<AotSsaMaterialization>,
+    },
     IntShl {
         lhs: AotSsaValueId,
         rhs: AotSsaValueId,
@@ -321,6 +325,7 @@ impl AotSsaInstKind {
     fn inputs(&self) -> Vec<AotSsaValueId> {
         match self {
             Self::LocalWrite { .. }
+            | Self::ShlGuard { .. } // Verified by checking the materializations.
             | Self::IntConst(_)
             | Self::FloatConst(_)
             | Self::BoolConst(_)
@@ -587,6 +592,11 @@ impl AotSsaProgram {
                             block: block.id,
                             value: input,
                         });
+                    }
+                }
+                if let AotSsaInstKind::ShlGuard { stack, locals } = &inst.kind {
+                    for materialization in stack.iter().chain(locals) {
+                        verify_materialization(materialization, &available_values)?;
                     }
                 }
                 available_values.insert(inst.output.id, inst.output.repr);
@@ -1915,14 +1925,7 @@ fn apply_direct_instruction<E: InstEmitter>(
         AotInstruction::IMul => emit_typed_int_binary(frame, emitter, ip, "imul", |lhs, rhs| {
             AotSsaInstKind::IntMul { lhs, rhs }
         }),
-        AotInstruction::Shl => emit_binary(
-            frame,
-            emitter,
-            ip,
-            "shl",
-            AotSsaValueRepr::I64,
-            |lhs, rhs| AotSsaInstKind::IntShl { lhs, rhs },
-        ),
+        AotInstruction::Shl => emit_shl(frame, emitter, ip),
         AotInstruction::Shr => emit_binary(
             frame,
             emitter,
@@ -2133,22 +2136,24 @@ fn apply_direct_instruction<E: InstEmitter>(
             AotSsaInstKind::FloatMod { lhs, rhs }
         }),
         AotInstruction::Ceq => {
+            use AotSsaValueRepr::{Bool, F64, I64, Tagged};
+
             let rhs = frame.pop(ip, "ceq")?;
             let lhs = frame.pop(ip, "ceq")?;
             let kind = match (lhs.value.repr, rhs.value.repr) {
-                (AotSsaValueRepr::I64, AotSsaValueRepr::I64) => Some(AotSsaInstKind::IntCmpEq {
+                (I64, I64) => Some(AotSsaInstKind::IntCmpEq {
                     lhs: lhs.value.id,
                     rhs: rhs.value.id,
                 }),
-                (AotSsaValueRepr::Bool, AotSsaValueRepr::Bool) => Some(AotSsaInstKind::BoolCmpEq {
+                (Bool, Bool) => Some(AotSsaInstKind::BoolCmpEq {
                     lhs: lhs.value.id,
                     rhs: rhs.value.id,
                 }),
-                (AotSsaValueRepr::F64, AotSsaValueRepr::F64) => Some(AotSsaInstKind::FloatCmpEq {
+                (F64, F64) => Some(AotSsaInstKind::FloatCmpEq {
                     lhs: lhs.value.id,
                     rhs: rhs.value.id,
                 }),
-                (AotSsaValueRepr::Tagged, AotSsaValueRepr::Tagged) => {
+                (Tagged, Tagged) => {
                     let tagged_kind = match operand_types_at(program, ip) {
                         (ValueType::String, ValueType::String) => AotSsaInstKind::StringCmpEq {
                             lhs: lhs.value.id,
@@ -2169,7 +2174,7 @@ fn apply_direct_instruction<E: InstEmitter>(
                     };
                     Some(tagged_kind)
                 }
-                (AotSsaValueRepr::Tagged, AotSsaValueRepr::I64)
+                (Tagged, I64)
                     if operand_types_at(program, ip) == (ValueType::Int, ValueType::Int) =>
                 {
                     let lhs_int = emitter.emit(
@@ -2184,7 +2189,7 @@ fn apply_direct_instruction<E: InstEmitter>(
                         rhs: rhs.value.id,
                     })
                 }
-                (AotSsaValueRepr::I64, AotSsaValueRepr::Tagged)
+                (I64, Tagged)
                     if operand_types_at(program, ip) == (ValueType::Int, ValueType::Int) =>
                 {
                     let rhs_int = emitter.emit(
@@ -2199,6 +2204,15 @@ fn apply_direct_instruction<E: InstEmitter>(
                         rhs: rhs_int.id,
                     })
                 }
+                (Tagged, I64 | F64 | Bool) | (I64 | F64 | Bool, Tagged) => {
+                    Some(AotSsaInstKind::TaggedCmpEq {
+                        lhs: lhs.value.id,
+                        rhs: rhs.value.id,
+                    })
+                }
+                // Same-representation scalar pairs were handled above. Value::eq
+                // compares different scalar variants as unequal without coercion.
+                (I64 | F64 | Bool, I64 | F64 | Bool) => Some(AotSsaInstKind::BoolConst(false)),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -2325,6 +2339,50 @@ fn emit_unary<E: InstEmitter>(
     }
     frame.stack.push(FrameValue {
         value: emitter.emit(ip, build(input.value.id), repr),
+    });
+    Ok(true)
+}
+
+fn emit_shl<E: InstEmitter>(
+    frame: &mut Frame,
+    emitter: &mut E,
+    ip: usize,
+) -> Result<bool, AotSsaBuildError> {
+    let [lhs, rhs] = *frame
+        .stack
+        .last_chunk()
+        .ok_or(AotSsaBuildError::StackUnderflow {
+            ip,
+            instruction: "shl",
+        })?;
+    if ![lhs, rhs].iter().all(|operand| {
+        matches!(
+            operand.value.repr,
+            AotSsaValueRepr::I64 | AotSsaValueRepr::Tagged
+        )
+    }) {
+        return Ok(false);
+    }
+    emitter.emit(
+        ip,
+        AotSsaInstKind::ShlGuard {
+            stack: materialize_values(&frame.stack),
+            locals: materialize_values(&frame.locals),
+        },
+        AotSsaValueRepr::Bool,
+    );
+    frame.stack.truncate(frame.stack.len() - 2);
+    let lhs = coerce_numeric_to_int(emitter, ip, lhs.value);
+    let rhs = coerce_numeric_to_int(emitter, ip, rhs.value);
+    frame.stack.push(FrameValue {
+        value: emitter.emit(
+            ip,
+            AotSsaInstKind::IntShl {
+                lhs: lhs.id,
+                rhs: rhs.id,
+            },
+            AotSsaValueRepr::I64,
+        ),
     });
     Ok(true)
 }
@@ -2959,6 +3017,44 @@ fn promoted_numeric_result_repr(arg_reprs: &[AotSsaValueRepr]) -> Option<AotSsaV
 mod tests {
     use super::*;
     use crate::{BytecodeBuilder, HostImport, Value};
+
+    #[cfg(feature = "cranelift-jit")]
+    #[test]
+    fn aot_ssa_tagged_mul_shl_and_ceq_complete_without_interpreter_boundary() {
+        let mut code = BytecodeBuilder::new();
+        code.ldloc(0);
+        code.ldc(0);
+        code.mul();
+        code.ldc(1);
+        code.shl();
+        code.ldloc(1);
+        code.ldc(2);
+        code.ceq();
+        code.ret();
+
+        let program = Program::new(
+            vec![Value::Int(2), Value::Int(3), Value::Float(2.0)],
+            code.finish(),
+        )
+        .with_local_count(2);
+        let mut vm = crate::Vm::new_with_jit_config(
+            program,
+            crate::JitConfig {
+                enabled: false,
+                ..crate::JitConfig::default()
+            },
+        );
+        vm.set_local(0, Value::Int(9_007_199_254_740_993)).unwrap();
+        vm.set_local(1, Value::Int(2)).unwrap();
+        vm.compile_aot().unwrap();
+        assert_eq!(vm.run().unwrap(), crate::VmStatus::Halted);
+        assert_eq!(
+            vm.stack(),
+            &[Value::Int(144_115_188_075_855_888), Value::Bool(false)]
+        );
+        assert_eq!(vm.aot_exec_count(), 1);
+        assert!(!vm.engine.aot_interpreter_boundary_hit);
+    }
 
     fn compile_legacy(source: &str) -> crate::CompiledProgram {
         crate::compile_source_with_flavor_and_options(
