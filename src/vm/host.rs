@@ -3459,7 +3459,35 @@ impl Vm {
         }
     }
 
+    /// Marks the host-dispatch boundary and runs one host call.
+    ///
+    /// `instance.host_dispatch_depth` is nonzero exactly while a host function
+    /// is executing. That is the only live-frame state the fragment seam
+    /// admits (`Vm::call_fragment_entry`), so the marker is maintained on every
+    /// path — success, typed error, and rejected outcome — and never across a
+    /// run boundary.
     pub(super) fn execute_host_call(
+        &mut self,
+        index: u16,
+        argc_u8: u8,
+        call_ip: usize,
+    ) -> VmResult<HostCallExecOutcome> {
+        self.instance.host_dispatch_depth = self.instance.host_dispatch_depth.saturating_add(1);
+        // A panicking host function must not leave the boundary marker set: the
+        // unwind is re-raised unchanged (the established host-panic contract),
+        // but the marker is cleared first so a reset or a later admission check
+        // cannot mistake a dead run for a live dispatch.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_host_call_inner(index, argc_u8, call_ip)
+        }));
+        self.instance.host_dispatch_depth = self.instance.host_dispatch_depth.saturating_sub(1);
+        match outcome {
+            Ok(outcome) => outcome,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    fn execute_host_call_inner(
         &mut self,
         index: u16,
         argc_u8: u8,

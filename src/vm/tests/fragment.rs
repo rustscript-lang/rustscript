@@ -623,3 +623,744 @@ fn fragment_program_is_not_serializable() {
     // The un-appended parent still encodes.
     assert!(crate::vmbc::encode_program(&base).is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// Stage B: re-entrant invocation from a live host dispatch
+//
+// The seam admits a fragment entry from exactly two states: a halted VM, and
+// a host function executing at a `Call` site. These tests drive the second
+// state through real host dispatch (`Vm::bind_function` + `Vm::run`), so the
+// save/restore contract is exercised against the interpreter rather than a
+// hand-placed frame stack.
+// ---------------------------------------------------------------------------
+
+use crate::vm::host::{CallOutcome, CallReturn, HostFunction};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Everything the fragment seam promises to restore around a nested entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CallerState {
+    ip: usize,
+    stack_len: usize,
+    locals_len: usize,
+    frames: Vec<VmExecutionFrameSnapshot>,
+    call_depth: usize,
+    map_iterators_len: usize,
+    owned_callables: usize,
+    capture_cells: usize,
+    shared_capture_slots: usize,
+    host_return_present: bool,
+}
+
+impl CallerState {
+    fn of(vm: &Vm) -> Self {
+        Self {
+            ip: vm.instance.ip,
+            stack_len: vm.instance.stack.len(),
+            locals_len: vm.instance.locals.len(),
+            frames: vm.execution_frames(),
+            call_depth: vm.instance.call_depth,
+            map_iterators_len: vm.instance.map_iterators.len(),
+            owned_callables: vm.instance.owned_callables.len(),
+            capture_cells: vm.instance.capture_cells.len(),
+            shared_capture_slots: vm.instance.shared_capture_slots.len(),
+            host_return_present: vm.instance.host_return.is_some(),
+        }
+    }
+
+    /// Every interpreter field the seam promises to restore. `owned_callables`
+    /// is the one deliberate effect: the nested entry's callable stays
+    /// registered with the VM after the run (it is owned, not a leak), so it is
+    /// compared separately by the tests.
+    fn matches_restored(&self, other: &Self) -> bool {
+        self.ip == other.ip
+            && self.stack_len == other.stack_len
+            && self.locals_len == other.locals_len
+            && self.frames == other.frames
+            && self.call_depth == other.call_depth
+            && self.map_iterators_len == other.map_iterators_len
+            && self.capture_cells == other.capture_cells
+            && self.shared_capture_slots == other.shared_capture_slots
+            && self.host_return_present == other.host_return_present
+    }
+}
+
+fn fragment_frame_error(error: FragmentError) -> VmError {
+    match error {
+        FragmentError::Frame(error) => error,
+        other => VmError::HostError(other.to_string()),
+    }
+}
+
+/// One parent program: `host::eval_once()` then `host::tick()`, added. The
+/// tick proves the instruction after the host call runs exactly once.
+fn mid_run_parent_program(local_count: usize) -> Program {
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.call(1, 0);
+    code.add();
+    code.ret();
+    let imports = vec![
+        HostImport {
+            name: "test::eval_once".to_owned(),
+            arity: 0,
+            return_type: ValueType::Int,
+        },
+        HostImport {
+            name: "test::tick".to_owned(),
+            arity: 0,
+            return_type: ValueType::Int,
+        },
+    ];
+    Program::with_imports_and_debug(Vec::new(), code.finish(), imports, None)
+        .with_local_count(local_count)
+}
+
+/// Host call that appends a source fragment to the running program and runs it
+/// on the same VM, recording the caller state it observed across the nested run.
+struct AppendAndRunHost {
+    source: &'static str,
+    observed: Arc<Mutex<Vec<(CallerState, CallerState, Value)>>>,
+}
+
+impl HostFunction for AppendAndRunHost {
+    fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        let before = CallerState::of(vm);
+        let entry = vm
+            .append_compiled_fragment(compile_fragment(self.source), Some("eval"))
+            .map_err(fragment_frame_error)?;
+        let value = vm.call_fragment_entry(entry.prototype_id, &[])?;
+        let after = CallerState::of(vm);
+        self.observed
+            .lock()
+            .expect("observed lock")
+            .push((before, after, value.clone()));
+        Ok(CallOutcome::Return(CallReturn::one(value)))
+    }
+}
+
+struct TickHost {
+    ticks: Arc<AtomicU64>,
+}
+
+impl HostFunction for TickHost {
+    fn call(&mut self, _vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        self.ticks.fetch_add(1, Ordering::SeqCst);
+        Ok(CallOutcome::Return(CallReturn::one(Value::Int(0))))
+    }
+}
+
+#[test]
+fn fragment_reentrant_entry_from_live_host_call_restores_caller_state() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let ticks = Arc::new(AtomicU64::new(0));
+    let mut vm = Vm::new(mid_run_parent_program(0));
+    vm.bind_function(
+        "test::eval_once",
+        Box::new(AppendAndRunHost {
+            source: "fn double(x: int) -> int { x * 2 } let base = 21; double(base);",
+            observed: Arc::clone(&observed),
+        }),
+    );
+    vm.bind_function(
+        "test::tick",
+        Box::new(TickHost {
+            ticks: Arc::clone(&ticks),
+        }),
+    );
+
+    assert_eq!(
+        vm.run().expect("mid-run fragment host call must complete"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), &[Value::Int(42)]);
+    assert_eq!(
+        ticks.load(Ordering::SeqCst),
+        1,
+        "the instruction after the host call executes exactly once"
+    );
+    assert_eq!(vm.instance.host_dispatch_depth, 0);
+    assert_eq!(vm.instance.fragment_call_depth, 0);
+
+    let observed = observed.lock().expect("observed lock");
+    let (before, after, value) = observed.first().expect("one nested run");
+    assert_eq!(value, &Value::Int(42), "fragment completed and returned");
+    assert!(
+        before.matches_restored(after),
+        "ip, stack, frames, locals, call depth, map iterators, host return unchanged:\n before {before:?}\n after  {after:?}"
+    );
+    assert_eq!(
+        after.owned_callables,
+        before.owned_callables + 1,
+        "only the nested entry's owned callable was registered"
+    );
+    assert_eq!(before.frames.len(), 1, "the caller's root frame is live");
+    assert_eq!(
+        before.ip, 4,
+        "the host call advanced ip past its own operands"
+    );
+    assert!(!before.host_return_present, "no stray host result");
+}
+
+/// Single-import parent: `host::eval_outer()` then `Ret`.
+fn single_import_parent_program(name: &str) -> Program {
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.ret();
+    Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![HostImport {
+            name: name.to_owned(),
+            arity: 0,
+            return_type: ValueType::Int,
+        }],
+        None,
+    )
+}
+
+/// Host call that appends a raw fragment (which itself calls another host
+/// function) mid-run, installs it while frames are live, and invokes the entry.
+struct NestedOuterHost {
+    depths: Arc<Mutex<Vec<usize>>>,
+}
+
+impl HostFunction for NestedOuterHost {
+    fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        self.depths
+            .lock()
+            .expect("depth lock")
+            .push(vm.instance.fragment_call_depth);
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        let fragment = Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![HostImport {
+                name: "test::eval_inner".to_owned(),
+                arity: 0,
+                return_type: ValueType::Int,
+            }],
+            None,
+        );
+        let budget = vm.fragment_budget();
+        let appended = vm
+            .program
+            .append_fragment(fragment, 0, Some("nested-outer"), &budget)
+            .map_err(|error| fragment_frame_error(FragmentError::Append(error)))?;
+        // Install with live interpreter frames: append-only numbering keeps the
+        // caller's ids valid.
+        let entry = vm
+            .install_appended_program(appended)
+            .map_err(fragment_frame_error)?;
+        let value = vm.call_fragment_entry(entry.prototype_id, &[])?;
+        Ok(CallOutcome::Return(CallReturn::one(value)))
+    }
+}
+
+/// Second-level host call: records its nesting depth, then appends and runs a
+/// source fragment of its own.
+struct NestedInnerHost {
+    depths: Arc<Mutex<Vec<usize>>>,
+    source: &'static str,
+}
+
+impl HostFunction for NestedInnerHost {
+    fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        self.depths
+            .lock()
+            .expect("depth lock")
+            .push(vm.instance.fragment_call_depth);
+        let entry = vm
+            .append_compiled_fragment(compile_fragment(self.source), Some("eval-inner"))
+            .map_err(fragment_frame_error)?;
+        let value = vm.call_fragment_entry(entry.prototype_id, &[])?;
+        Ok(CallOutcome::Return(CallReturn::one(value)))
+    }
+}
+
+fn nested_vm(depths: Arc<Mutex<Vec<usize>>>, max_depth: usize) -> Vm {
+    let mut vm = Vm::new(single_import_parent_program("test::eval_outer"));
+    vm.set_max_fragment_call_depth(max_depth)
+        .expect("fragment depth limit");
+    vm.bind_function(
+        "test::eval_outer",
+        Box::new(NestedOuterHost {
+            depths: Arc::clone(&depths),
+        }),
+    );
+    vm.bind_function(
+        "test::eval_inner",
+        Box::new(NestedInnerHost {
+            depths,
+            source: "let n = 5; n;",
+        }),
+    );
+    vm
+}
+
+#[test]
+fn fragment_reentrant_nested_fragment_chain_completes_and_unwinds() {
+    let depths = Arc::new(Mutex::new(Vec::new()));
+    let mut vm = nested_vm(Arc::clone(&depths), DEFAULT_MAX_FRAGMENT_CALL_DEPTH);
+
+    assert_eq!(
+        vm.run()
+            .expect("fragment -> host -> fragment must complete"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), &[Value::Int(5)]);
+    // Two levels of suspension were live at the inner host call.
+    assert_eq!(
+        *depths.lock().expect("depth lock"),
+        vec![0, 1],
+        "outer host runs at depth 0, the nested host at depth 1"
+    );
+    assert_eq!(vm.instance.fragment_call_depth, 0);
+    assert_eq!(vm.instance.host_dispatch_depth, 0);
+    assert_eq!(vm.instance.call_depth, 0);
+    assert!(vm.execution_frames().is_empty());
+    assert_eq!(
+        vm.program.fragment_entries().len(),
+        2,
+        "both fragments were appended and installed mid-run"
+    );
+}
+
+#[test]
+fn fragment_reentrant_call_depth_guard_fails_closed() {
+    let depths = Arc::new(Mutex::new(Vec::new()));
+    let mut vm = nested_vm(Arc::clone(&depths), 1);
+
+    let error = vm.run().expect_err("second nesting level must be refused");
+    assert!(
+        matches!(error, VmError::CallStackOverflow { limit } if limit == 1),
+        "typed depth guard, got {error:?}"
+    );
+    assert_eq!(
+        *depths.lock().expect("depth lock"),
+        vec![0, 1],
+        "the rejected call never entered its fragment frame"
+    );
+    // The whole chain unwound: no leaked counters, and the VM stays resettable.
+    assert_eq!(vm.instance.fragment_call_depth, 0);
+    assert_eq!(vm.instance.host_dispatch_depth, 0);
+    assert!(vm.execution_frames().len() <= 1);
+    vm.reset_for_reuse()
+        .expect("vm stays reusable after a refused nesting");
+}
+
+#[test]
+fn fragment_reentrant_rejects_unsupported_live_states() {
+    let mut vm = halted_vm("let base = 0; base;");
+    let _ = vm.instance.stack.pop();
+    let entry = vm
+        .append_compiled_fragment(compile_fragment("1 + 1;"), None)
+        .expect("fragment append");
+
+    // A live script frame outside a host dispatch is not a legal boundary.
+    vm.instance.execution_frames.push(ExecutionFrame {
+        continuation: FrameContinuation::ResumeBytecode { return_ip: 0 },
+        operand_stack_base: 0,
+        local_base: 0,
+        local_count: 0,
+        prototype_id: Some(0),
+    });
+    let error = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect_err("live frames outside a dispatch must be rejected");
+    assert!(
+        matches!(
+            error,
+            VmError::InvalidFrameState("fragment call requires a halted VM or host dispatch")
+        ),
+        "typed frame-state error, got {error:?}"
+    );
+    assert_eq!(vm.instance.fragment_call_depth, 0);
+    vm.instance.execution_frames.pop();
+
+    // Native/JIT dispatch is refused even when frames look halted, because the
+    // program swap would invalidate live code and constant addresses.
+    vm.engine.native_entry_depth = 1;
+    let error = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect_err("native dispatch must be rejected");
+    assert!(
+        matches!(
+            error,
+            VmError::InvalidFrameState("fragment call inside native execution")
+        ),
+        "typed native guard, got {error:?}"
+    );
+    vm.engine.native_entry_depth = 0;
+
+    // The halted baseline still admits the entry afterwards.
+    assert_eq!(
+        vm.call_fragment_entry(entry.prototype_id, &[])
+            .expect("halted baseline"),
+        Value::Int(2)
+    );
+}
+
+#[test]
+fn fragment_reentrant_out_of_fuel_preserves_reason_and_outer_resumes() {
+    let fuel_errors = Arc::new(Mutex::new(Vec::new()));
+    let caller_iterators = Arc::new(Mutex::new(Vec::new()));
+    let ticks = Arc::new(AtomicU64::new(0));
+    let mut vm = Vm::new(mid_run_parent_program(0));
+    vm.bind_function(
+        "test::eval_once",
+        Box::new(FuelEvalHost {
+            source: "let mut n = 0; while n < 1000 { n = n + 1; } n;",
+            fuel_errors: Arc::clone(&fuel_errors),
+            caller_iterators: Arc::clone(&caller_iterators),
+        }),
+    );
+    vm.bind_function(
+        "test::tick",
+        Box::new(TickHost {
+            ticks: Arc::clone(&ticks),
+        }),
+    );
+    // The caller owns an open map iterator across the nested run.
+    let map = Value::map(vec![(Value::string("k"), Value::Int(1))]);
+    let Value::Map(map) = map else {
+        unreachable!("map value")
+    };
+    vm.instance
+        .map_iterators
+        .push(vec![Some(crate::vm::map_iter::MapIteratorState::new(map))]);
+    vm.set_fuel(4);
+
+    assert_eq!(
+        vm.run().expect("refuelled outer run must complete"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), &[Value::Int(9)], "the host fallback was used");
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+
+    let fuel_errors = fuel_errors.lock().expect("fuel lock");
+    let (needed, remaining) = *fuel_errors.first().expect("one inner fuel failure");
+    assert!(needed > 0, "OutOfFuel keeps its accounting payload");
+    assert!(remaining <= 4);
+    assert_eq!(
+        *caller_iterators.lock().expect("iterator lock"),
+        vec![true],
+        "the nested failure did not run the caller's boundary cleanup"
+    );
+    assert_eq!(vm.instance.fragment_call_depth, 0);
+    assert_eq!(vm.instance.host_dispatch_depth, 0);
+    vm.clear_fuel();
+    vm.reset_for_reuse()
+        .expect("vm stays reusable after a mid-run fuel failure");
+}
+
+/// Host call that runs an over-budget fragment, records the exact error, then
+/// refuels and returns a fallback so the enclosing script can be shown to
+/// continue at the instruction after the host call.
+struct FuelEvalHost {
+    source: &'static str,
+    fuel_errors: Arc<Mutex<Vec<(u64, u64)>>>,
+    caller_iterators: Arc<Mutex<Vec<bool>>>,
+}
+
+impl HostFunction for FuelEvalHost {
+    fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        let entry = vm
+            .append_compiled_fragment(compile_fragment(self.source), Some("fuel"))
+            .map_err(fragment_frame_error)?;
+        match vm.call_fragment_entry(entry.prototype_id, &[]) {
+            Ok(value) => Ok(CallOutcome::Return(CallReturn::one(value))),
+            Err(VmError::OutOfFuel { needed, remaining }) => {
+                self.fuel_errors
+                    .lock()
+                    .expect("fuel lock")
+                    .push((needed, remaining));
+                // The nested driver must not run the caller's boundary cleanup:
+                // the caller's live map iterator is still open here.
+                let caller_live = vm
+                    .instance
+                    .map_iterators
+                    .iter()
+                    .flat_map(|frame| frame.iter())
+                    .any(Option::is_some);
+                self.caller_iterators
+                    .lock()
+                    .expect("iterator lock")
+                    .push(caller_live);
+                vm.add_fuel(1024)?;
+                Ok(CallOutcome::Return(CallReturn::one(Value::Int(9))))
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+#[test]
+fn fragment_reentrant_jit_caller_reaches_interpreter_boundary() {
+    // A JIT-compiled hot loop whose body calls a host function. Host calls are
+    // trace terminals on this VM: native code exits to the interpreter before
+    // dispatching, so the seam always observes `native_entry_depth == 0` and a
+    // mid-run append/call is admissible. This test pins that boundary — if a
+    // future backend starts dispatching user host functions from native code,
+    // the typed guard must fire instead, and this assertion is where it shows.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut code = BytecodeBuilder::new();
+    code.ldc(0);
+    code.stloc(0);
+    let loop_ip = code.position();
+    code.ldloc(0);
+    code.ldc(1);
+    code.clt();
+    let brfalse_operand_at = code.position() + 1;
+    code.brfalse(0);
+    code.call(0, 0);
+    code.pop();
+    code.ldloc(0);
+    code.ldc(2);
+    code.add();
+    code.stloc(0);
+    code.br(loop_ip);
+    let end_ip = code.position();
+    code.ret();
+    let mut bytes = code.finish();
+    bytes[brfalse_operand_at as usize..brfalse_operand_at as usize + 4]
+        .copy_from_slice(&end_ip.to_le_bytes());
+    let mut vm = Vm::new(
+        Program::with_imports_and_debug(
+            vec![Value::Int(0), Value::Int(40), Value::Int(1)],
+            bytes,
+            vec![HostImport {
+                name: "test::native_guard".to_owned(),
+                arity: 0,
+                return_type: ValueType::Int,
+            }],
+            None,
+        )
+        .with_local_count(1),
+    );
+    vm.set_jit_config(crate::JitConfig {
+        enabled: true,
+        hot_loop_threshold: 1,
+        max_trace_len: 512,
+    });
+    vm.bind_function(
+        "test::native_guard",
+        Box::new(NativeGuardHost {
+            seen: Arc::clone(&seen),
+        }),
+    );
+    assert_eq!(vm.run().expect("hot loop completes"), VmStatus::Halted);
+    assert!(
+        vm.jit_native_exec_count() > 0,
+        "the loop must actually execute native code"
+    );
+    assert!(
+        vm.stack().is_empty(),
+        "the root Halt frame pops without a result"
+    );
+
+    let seen = seen.lock().expect("seen lock");
+    assert_eq!(seen.len(), 40, "one host call per iteration");
+    for (depth, answer) in seen.iter() {
+        assert_eq!(*depth, 0, "host calls deopt before dispatching");
+        assert!(
+            answer.starts_with("completed"),
+            "mid-run append/call from a JIT-compiled caller is admissible, saw {answer}"
+        );
+    }
+    // Repeated program swaps inside a hot loop keep every id valid.
+    assert_eq!(vm.program.fragment_entries().len(), 40);
+    assert_eq!(vm.instance.host_dispatch_depth, 0);
+    assert_eq!(vm.instance.fragment_call_depth, 0);
+    assert_eq!(vm.instance.call_depth, 0);
+}
+
+/// Host function that tries to append and invoke a fragment, recording what the
+/// VM answered and the native-entry depth it observed.
+struct NativeGuardHost {
+    seen: Arc<Mutex<Vec<(u32, String)>>>,
+}
+
+impl HostFunction for NativeGuardHost {
+    fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        let depth = vm.engine.native_entry_depth;
+        let answer = match vm.append_compiled_fragment(compile_fragment("1 + 1;"), Some("guard")) {
+            Ok(entry) => match vm.call_fragment_entry(entry.prototype_id, &[]) {
+                Ok(value) => format!("completed {value:?}"),
+                Err(error) => error.to_string(),
+            },
+            Err(error) => fragment_frame_error(error).to_string(),
+        };
+        self.seen.lock().expect("seen lock").push((depth, answer));
+        Ok(CallOutcome::Return(CallReturn::one(Value::Int(0))))
+    }
+}
+
+#[test]
+fn fragment_reentrant_fused_call_ret_returns_once() {
+    // `Call` immediately followed by `Ret` takes the fused tail path, which
+    // advances `ip` a second time after dispatch. The fragment run must leave
+    // the saved `ip` intact so that path executes exactly once.
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut vm = Vm::new(single_import_parent_program("test::eval_once"));
+    vm.bind_function(
+        "test::eval_once",
+        Box::new(AppendAndRunHost {
+            source: "let n = 6; n * 7;",
+            observed: Arc::clone(&observed),
+        }),
+    );
+
+    assert_eq!(
+        vm.run().expect("fused tail call must complete"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), &[Value::Int(42)]);
+
+    let observed = observed.lock().expect("observed lock");
+    let (before, after, value) = observed.first().expect("one nested run");
+    assert_eq!(value, &Value::Int(42));
+    assert!(
+        before.matches_restored(after),
+        "caller state restored exactly"
+    );
+    assert_eq!(before.ip, 4, "fused path still resumes after the call");
+    assert_eq!(before.frames.len(), 1, "the fused Ret pops the root frame");
+    assert!(vm.execution_frames().is_empty());
+}
+
+#[test]
+fn fragment_reentrant_epoch_deadline_preserves_reason_and_outer_resumes() {
+    let epoch_errors = Arc::new(Mutex::new(Vec::new()));
+    let ticks = Arc::new(AtomicU64::new(0));
+    let mut vm = Vm::new(mid_run_parent_program(0));
+    vm.bind_function(
+        "test::eval_once",
+        Box::new(EpochEvalHost {
+            source: "let mut n = 0; while n < 1000 { n = n + 1; } n;",
+            epoch_errors: Arc::clone(&epoch_errors),
+        }),
+    );
+    vm.bind_function(
+        "test::tick",
+        Box::new(TickHost {
+            ticks: Arc::clone(&ticks),
+        }),
+    );
+    vm.set_epoch_deadline(4).expect("epoch deadline");
+
+    assert_eq!(
+        vm.run()
+            .expect("outer run must complete once the deadline is lifted"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), &[Value::Int(9)], "the host fallback was used");
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+
+    let epoch_errors = epoch_errors.lock().expect("epoch lock");
+    let (current, deadline) = *epoch_errors.first().expect("one inner epoch failure");
+    assert!(
+        current > deadline,
+        "EpochDeadlineReached keeps its exact payload ({current} > {deadline})"
+    );
+    assert_eq!(vm.instance.fragment_call_depth, 0);
+    assert_eq!(vm.instance.host_dispatch_depth, 0);
+    vm.clear_epoch_deadline();
+    vm.reset_for_reuse()
+        .expect("vm stays reusable after a mid-run epoch failure");
+}
+
+/// Same shape as [`FuelEvalHost`], for the epoch meter.
+struct EpochEvalHost {
+    source: &'static str,
+    epoch_errors: Arc<Mutex<Vec<(u64, u64)>>>,
+}
+
+impl HostFunction for EpochEvalHost {
+    fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        let entry = vm
+            .append_compiled_fragment(compile_fragment(self.source), Some("epoch"))
+            .map_err(fragment_frame_error)?;
+        // An external watchdog bump reached past the deadline while the
+        // fragment is running; the nested loop must report it as the original
+        // `EpochDeadlineReached`, not as a yield or a frame-state collapse.
+        vm.increment_epoch_by(10);
+        match vm.call_fragment_entry(entry.prototype_id, &[]) {
+            Ok(value) => Ok(CallOutcome::Return(CallReturn::one(value))),
+            Err(VmError::EpochDeadlineReached { current, deadline }) => {
+                self.epoch_errors
+                    .lock()
+                    .expect("epoch lock")
+                    .push((current, deadline));
+                vm.clear_epoch_deadline();
+                Ok(CallOutcome::Return(CallReturn::one(Value::Int(9))))
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+#[test]
+fn fragment_reentrant_nested_run_keeps_captures_alive() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut vm = Vm::new(mid_run_parent_program(1));
+    vm.bind_function(
+        "test::eval_once",
+        Box::new(AppendAndRunHost {
+            source: "let value = 41; let get = || value; get() + 1;",
+            observed: Arc::clone(&observed),
+        }),
+    );
+    vm.bind_function(
+        "test::tick",
+        Box::new(TickHost {
+            ticks: Arc::new(AtomicU64::new(0)),
+        }),
+    );
+
+    // The caller owns a live capture cell in its own frame slot.
+    let caller_cell = Arc::new(Mutex::new(Value::Int(41)));
+    vm.instance.shared_capture_slots.insert(0);
+    vm.instance
+        .capture_cells
+        .insert(0, Arc::clone(&caller_cell));
+
+    assert_eq!(
+        vm.run()
+            .expect("fragment with a captured value must complete"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), &[Value::Int(42)]);
+
+    // The fragment's closure read its captured value during the nested run...
+    let observed = observed.lock().expect("observed lock");
+    let (before, after, value) = observed.first().expect("one nested run");
+    assert_eq!(value, &Value::Int(42));
+    assert!(
+        before.matches_restored(after),
+        "caller capture bookkeeping unchanged:\n before {before:?}\n after  {after:?}"
+    );
+    assert_eq!(before.capture_cells, 1, "only the caller's cell is live");
+
+    // ...and the nested unwind reclaimed the fragment's own cells without
+    // sweeping the caller's.
+    assert_eq!(
+        vm.instance.capture_cells.len(),
+        1,
+        "fragment capture cells were reclaimed"
+    );
+    let survivor = vm
+        .instance
+        .capture_cells
+        .get(&0)
+        .expect("caller capture cell survives the nested run");
+    assert!(Arc::ptr_eq(survivor, &caller_cell));
+    assert_eq!(
+        *caller_cell.lock().expect("cell lock"),
+        Value::Int(41),
+        "caller captured value intact"
+    );
+    assert!(vm.instance.shared_capture_slots.contains(&0));
+}
