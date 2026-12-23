@@ -77,6 +77,14 @@ pub(crate) struct Instance {
     pub(crate) active_operand_stack_base_cache: usize,
     pub(crate) call_depth: usize,
     pub(crate) run_depth: usize,
+    /// Nesting depth of host-function dispatch. Nonzero exactly while a host
+    /// function is running on this instance; the fragment seam admits re-entry
+    /// only at that boundary (`Vm::call_fragment_entry`).
+    pub(crate) host_dispatch_depth: u32,
+    /// Nesting depth of fragment-entry invocations. Each level suspends one
+    /// outer run and drives a private interpreter loop, so this is also the
+    /// Rust-stack recursion depth the fragment call-depth guard bounds.
+    pub(crate) fragment_call_depth: usize,
     pub(crate) max_script_call_depth: usize,
     pub(crate) host_return: Option<Value>,
     // Sticky across interpreter reset while the old scope is still closing.
@@ -123,6 +131,8 @@ impl Instance {
             active_operand_stack_base_cache: 0,
             call_depth: 0,
             run_depth: 0,
+            host_dispatch_depth: 0,
+            fragment_call_depth: 0,
             max_script_call_depth: DEFAULT_MAX_SCRIPT_CALL_DEPTH,
             host_return: None,
             callback_publication_unresolved: false,
@@ -170,6 +180,8 @@ impl Instance {
         self.initialize_root_callable_bindings(program, on_registration);
         self.call_depth = 0;
         self.run_depth = 0;
+        self.host_dispatch_depth = 0;
+        self.fragment_call_depth = 0;
         self.execution_frames.clear();
         self.execution_frames
             .push(ExecutionFrame::root(program.local_count));
@@ -196,6 +208,8 @@ impl Instance {
             || self.active_local_base_cache != 0
             || self.active_operand_stack_base_cache != 0
             || self.call_depth != 0
+            || self.host_dispatch_depth != 0
+            || self.fragment_call_depth != 0
             || self.host_return.is_some()
             || self.callback_publication_unresolved
             || !self.queued_callables.is_empty()

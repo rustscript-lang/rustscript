@@ -287,6 +287,13 @@ pub type VmResult<T> = Result<T, VmError>;
 
 pub const DEFAULT_MAX_SCRIPT_CALL_DEPTH: usize = 1024;
 
+/// Default bound on nested fragment-entry invocations. Each level is one
+/// suspended outer run plus one private interpreter loop on the Rust stack,
+/// so the limit is deliberately small and is enforced independently of fuel
+/// metering (a fragment->host->fragment cycle must fail closed even when
+/// interruption is disabled).
+pub const DEFAULT_MAX_FRAGMENT_CALL_DEPTH: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmStatus {
     Halted,
@@ -421,6 +428,9 @@ pub struct Vm {
     pub(crate) host: HostRuntime,
     /// Growth guard for appended fragments. Per-VM and caller-settable.
     fragment_budget: FragmentBudget,
+    /// Bound on nested fragment-entry invocations (see
+    /// [`DEFAULT_MAX_FRAGMENT_CALL_DEPTH`]). Per-VM and caller-settable.
+    max_fragment_call_depth: usize,
 }
 
 pub(crate) enum ExecOutcome {
@@ -1421,6 +1431,7 @@ impl Vm {
             run_ctx: RunContext::default(),
             host,
             fragment_budget: FragmentBudget::default(),
+            max_fragment_call_depth: DEFAULT_MAX_FRAGMENT_CALL_DEPTH,
         }
     }
 
@@ -4243,6 +4254,10 @@ impl Vm {
         self.instance.host_return = None;
         self.instance.waiting_host_op = None;
         self.instance.drop_invocation_state();
+        // A shutdown VM owns no dispatch and no suspended fragment level, so a
+        // later `is_reusable`/reset check cannot inherit a leaked counter.
+        self.instance.host_dispatch_depth = 0;
+        self.instance.fragment_call_depth = 0;
         self.instance.shutdown = true;
     }
 
@@ -4469,6 +4484,23 @@ impl Vm {
         self.fragment_budget = budget;
     }
 
+    /// Maximum nesting of fragment-entry invocations from host dispatch.
+    pub fn max_fragment_call_depth(&self) -> usize {
+        self.max_fragment_call_depth
+    }
+
+    /// Sets the bound on nested fragment-entry invocations.
+    ///
+    /// The limit must be greater than zero. The current nesting depth is not
+    /// unwound; the new limit is checked before the next entry is invoked.
+    pub fn set_max_fragment_call_depth(&mut self, limit: usize) -> VmResult<()> {
+        if limit == 0 {
+            return Err(VmError::InvalidCallStackLimit(limit));
+        }
+        self.max_fragment_call_depth = limit;
+        Ok(())
+    }
+
     /// Compiles `source` with the caller's flavor/options and appends it to
     /// this VM's program. The fragment becomes a zero-arity entry callable.
     pub fn append_source_fragment(
@@ -4543,9 +4575,13 @@ impl Vm {
     /// Installs the merged program produced by [`Program::append_fragment`].
     ///
     /// Append-only numbering means no live frame, local slot or owned callable
-    /// changes meaning, so install is legal both while halted and while a host
-    /// call is dispatching. It never resets the instance or invalidates
-    /// callback registries. Returns the new entry record.
+    /// changes meaning, so install is legal while a host call is dispatching:
+    /// the caller's `ip`, frame list, local slots, owned callables and
+    /// in-flight host slot table all keep their identities, and only the
+    /// program-derived backend caches are rebound. It never resets the
+    /// instance or invalidates callback registries. Native/JIT dispatch is the
+    /// one state that cannot install, because compiled code embeds offsets and
+    /// constant addresses from the old program. Returns the new entry record.
     pub fn install_appended_program(
         &mut self,
         appended: AppendedProgram,
@@ -4631,19 +4667,51 @@ impl Vm {
 
     /// Runs an appended entry on this same VM, re-entrantly from a host call.
     ///
-    /// The interpreter state of the suspended outer run is saved and restored;
-    /// the fragment frame is a `ReturnToHost` frame (no new frame kind). Fuel
-    /// and epoch share the VM's single meter, and exhaustion is returned as
-    /// the original `VmError` rather than a collapsed frame-state error.
+    /// Two admission states are legal, and nothing else:
+    ///
+    /// * **Halted** — no frames (a completed run popped its root) or exactly
+    ///   the pristine root `Halt` frame (never started / reset). This is the
+    ///   state `start_callable` accepts.
+    /// * **Host dispatch** — a host function is executing
+    ///   (`instance.host_dispatch_depth > 0`), so the live frames, the
+    ///   operand-stack tail and the instruction pointer describe a *suspended
+    ///   call site* rather than an arbitrary interpreter state. That is the
+    ///   boundary `eval`/`Function`/`load` need: the host function appends a
+    ///   fragment and runs it while the enclosing script waits inside its own
+    ///   `Call`.
+    ///
+    /// Any other live-frame state is rejected with a typed [`VmError`]: a
+    /// pending host operation, a callable stream completion, native/JIT
+    /// dispatch, or a foreign frame stack outside a dispatch boundary.
+    ///
+    /// The suspended outer state is saved and restored
+    /// ([`FragmentCallBaseline`]), the fragment frame is a `ReturnToHost` frame
+    /// (no new frame kind), and the private nested driver keeps `OutOfFuel` /
+    /// `EpochDeadlineReached` exact instead of collapsing them into `Yielded`.
+    /// Nesting is bounded by [`Vm::max_fragment_call_depth`] independently of
+    /// fuel; fuel, epoch and the per-frame local budget are the VM's own
+    /// shared limits, and program growth is bounded by the append budget.
     pub fn call_fragment_entry(&mut self, prototype_id: u32, args: &[Value]) -> VmResult<Value> {
+        self.admit_fragment_entry(prototype_id, args)?;
+        // One suspended level per entry. The counter is bounded without
+        // consulting the shared fuel meter, so a fragment -> host -> fragment
+        // cycle fails closed even when interruption metering is disabled.
+        let depth = self.instance.fragment_call_depth;
+        self.instance.fragment_call_depth = depth + 1;
+        let result = self.run_admitted_fragment_entry(prototype_id);
+        self.instance.fragment_call_depth = depth;
+        result
+    }
+
+    /// Admission checks for [`Vm::call_fragment_entry`]: every check that can
+    /// reject the call, with no mutation.
+    fn admit_fragment_entry(&mut self, prototype_id: u32, args: &[Value]) -> VmResult<()> {
         self.ensure_scope_ready()?;
         if self.instance.shutdown {
             return Err(VmError::InvalidFrameState("vm is shut down"));
         }
-        let entry = self
-            .program
+        self.program
             .fragment_entry(prototype_id)
-            .cloned()
             .ok_or(VmError::InvalidCallablePrototype(prototype_id))?;
         if !args.is_empty() {
             return Err(VmError::CallableArityMismatch {
@@ -4652,24 +4720,14 @@ impl Vm {
                 got: args.len().min(u8::MAX as usize) as u8,
             });
         }
-        // A halted VM either has no frames (a completed run popped its root)
-        // or exactly the pristine root `Halt` frame (never started / reset).
-        match self.instance.execution_frames.as_slice() {
-            [] => {}
-            [frame]
-                if frame.prototype_id.is_none()
-                    && frame.local_base == 0
-                    && frame.operand_stack_base == 0
-                    && frame.local_count == self.program.local_count => {}
-            _ => {
-                return Err(VmError::InvalidFrameState(
-                    "fragment call requires a halted VM",
-                ));
-            }
-        }
         if self.instance.waiting_host_op.is_some() || self.instance.host_stream.is_some() {
             return Err(VmError::InvalidFrameState(
                 "fragment call requires a non-waiting VM",
+            ));
+        }
+        if self.stream_completion_running() {
+            return Err(VmError::InvalidFrameState(
+                "fragment call inside callable stream completion",
             ));
         }
         if self.engine.native_entry_depth > 0 {
@@ -4677,12 +4735,41 @@ impl Vm {
                 "fragment call inside native execution",
             ));
         }
+        if self.instance.host_dispatch_depth == 0 {
+            // Outside a dispatch boundary only a halted VM is admissible: no
+            // frames at all, or exactly the pristine root `Halt` frame. Every
+            // other frame shape is a live interpreter state the save/restore
+            // table cannot cover.
+            match self.instance.execution_frames.as_slice() {
+                [] => {}
+                [frame]
+                    if frame.prototype_id.is_none()
+                        && frame.local_base == 0
+                        && frame.operand_stack_base == 0
+                        && frame.local_count == self.program.local_count => {}
+                _ => {
+                    return Err(VmError::InvalidFrameState(
+                        "fragment call requires a halted VM or host dispatch",
+                    ));
+                }
+            }
+        }
         if self.instance.call_depth >= self.instance.max_script_call_depth {
             return Err(VmError::CallStackOverflow {
                 limit: self.instance.max_script_call_depth,
             });
         }
+        if self.instance.fragment_call_depth >= self.max_fragment_call_depth {
+            return Err(VmError::CallStackOverflow {
+                limit: self.max_fragment_call_depth,
+            });
+        }
+        Ok(())
+    }
 
+    /// The save/nested-run/restore half of a fragment entry whose admission
+    /// checks already passed.
+    fn run_admitted_fragment_entry(&mut self, prototype_id: u32) -> VmResult<Value> {
         let saved = FragmentCallBaseline {
             ip: self.instance.ip,
             stack_len: self.instance.stack.len(),
@@ -4733,10 +4820,12 @@ impl Vm {
                 let value = self.instance.host_return.take().unwrap_or(Value::Null);
                 self.instance.stack.truncate(stack_base);
                 self.restore_fragment_baseline(&saved);
-                let _ = entry;
                 Ok(value)
             }
             Ok(_) => {
+                // `Yielded`/`Waiting` inside the fragment cannot be resumed:
+                // the outer instruction pointer already points past the host
+                // call's operands, so a re-execution would duplicate effects.
                 self.abort_host_invocation(stack_base, frame_base);
                 self.restore_fragment_baseline(&saved);
                 Err(VmError::InvalidFrameState(
@@ -4744,6 +4833,8 @@ impl Vm {
                 ))
             }
             Err(error) => {
+                // Fuel/epoch exhaustion keeps its original payload; the outer
+                // state is restored so the host contract still holds.
                 self.abort_host_invocation(stack_base, frame_base);
                 self.restore_fragment_baseline(&saved);
                 Err(error)
