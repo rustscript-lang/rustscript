@@ -629,6 +629,133 @@ pub struct RetCleanupPlan {
     pub locals: Vec<RetCleanupLocal>,
 }
 
+/// One appended fragment addressable as a synthetic zero-arity script entry.
+///
+/// The entry record is immutable program metadata: it is appended by
+/// [`Program::append_fragment`] and never serialized. All ids and ips in this
+/// record are already expressed in the *merged* program's id space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FragmentEntry {
+    /// Prototype id of the synthetic zero-arity entry callable.
+    pub prototype_id: u32,
+    /// Prototype-id range owned by this fragment's own callables. The synthetic
+    /// entry prototype sits immediately after this range and is excluded.
+    pub prototypes: std::ops::Range<u32>,
+    /// Constant-id range owned by this fragment.
+    pub constants: std::ops::Range<u32>,
+    /// Code range of the fragment's root statement list.
+    pub code: std::ops::Range<u32>,
+    /// Frame local count the entry must be called with.
+    pub local_count: usize,
+    /// Root callable bindings owned by this entry (ids already relocated).
+    pub root_callable_bindings: Vec<RootCallableBinding>,
+    /// Fragment debug line table, shifts already applied to line offsets.
+    pub debug: Option<crate::debug_info::DebugInfo>,
+    /// `Some(name)` when the caller labelled the fragment (diagnostics only).
+    pub label: Option<Box<str>>,
+}
+
+/// Result of a successful [`Program::append_fragment`] merge.
+#[derive(Clone, Debug)]
+pub struct AppendedProgram {
+    pub program: Program,
+    pub entry: FragmentEntry,
+}
+
+/// Per-VM growth budget for appended fragments. Checked by
+/// [`Program::append_fragment`] against the sums of the records already
+/// present on the program, so repeated appends cannot grow without bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FragmentBudget {
+    pub max_entries: usize,
+    pub max_appended_code_bytes: usize,
+    pub max_appended_prototypes: usize,
+    pub max_appended_constants: usize,
+}
+
+impl Default for FragmentBudget {
+    fn default() -> Self {
+        Self {
+            max_entries: 256,
+            max_appended_code_bytes: 1024 * 1024,
+            max_appended_prototypes: 4096,
+            max_appended_constants: 65536,
+        }
+    }
+}
+
+/// Append-time failures. Deliberately independent of `VmError` so the merge
+/// stays usable by artifact-layer users (`pd-vm-nostd`, `vmbc`) that never
+/// construct a VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppendError {
+    /// A relocated index would exceed its operand width.
+    IndexOverflow { what: &'static str, index: u64 },
+    /// An integer id or ip would overflow the program's operand space.
+    ProgramTooLarge(&'static str),
+    /// The fragment contains an opcode this ISA does not define.
+    InvalidOpcode(u8),
+    /// The fragment's code ends inside an instruction operand.
+    TruncatedCode,
+    /// A fragment-local jump leaves the fragment's code or does not land on an
+    /// instruction boundary.
+    InvalidJumpTarget { target: u32 },
+    /// A `CallScript`/host-callable target is outside the fragment's own id
+    /// space.
+    InvalidCallablePrototype(u32),
+    /// Two fragments (or a fragment and the parent) declare one struct name
+    /// with different shapes. Merging is fail-closed, never "last wins".
+    NamedStructConflict(Box<str>),
+    /// An entry or appended prototype frame exceeds per-frame local limits.
+    FrameLocalLimit { requested: usize, limit: usize },
+    /// A caller-configured append budget was exceeded.
+    BudgetExceeded {
+        what: &'static str,
+        requested: usize,
+        limit: usize,
+    },
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppendError::IndexOverflow { what, index } => {
+                write!(f, "relocated {what} index {index} overflows its operand")
+            }
+            AppendError::ProgramTooLarge(what) => write!(f, "program id space exhausted: {what}"),
+            AppendError::InvalidOpcode(opcode) => {
+                write!(f, "fragment contains invalid opcode 0x{opcode:02X}")
+            }
+            AppendError::TruncatedCode => write!(f, "fragment code ends inside an instruction"),
+            AppendError::InvalidJumpTarget { target } => {
+                write!(f, "fragment jump target {target} is invalid")
+            }
+            AppendError::InvalidCallablePrototype(id) => {
+                write!(f, "fragment call targets unknown prototype {id}")
+            }
+            AppendError::NamedStructConflict(name) => {
+                write!(f, "conflicting named struct declaration '{name}'")
+            }
+            AppendError::FrameLocalLimit { requested, limit } => {
+                write!(f, "frame local count {requested} exceeds limit {limit}")
+            }
+            AppendError::BudgetExceeded {
+                what,
+                requested,
+                limit,
+            } => write!(
+                f,
+                "fragment budget exceeded for {what}: requested {requested}, limit {limit}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AppendError {}
+
+/// Builtin call ids occupy `0xFF8C..=0xFFFF`; host-import slots live below.
+const FIRST_BUILTIN_CALL_INDEX: u16 = 0xFF8C;
+
 /// Hard upper bound for a single interpreter frame's local slots.
 ///
 /// This is deliberately below the wire-format count ceiling: metadata may be
@@ -666,6 +793,10 @@ pub struct Program {
     /// Err-path `Ret` sites and the owned locals to close before frame drain.
     /// Empty for programs that do not use `?`.
     pub(crate) ret_cleanups: Vec<RetCleanupPlan>,
+    /// Append records for synthetic fragment entries, in append order. Empty
+    /// for every program that never merged a fragment. Not serialized: the
+    /// merged id space is in-process only.
+    fragment_entries: Vec<FragmentEntry>,
     #[allow(dead_code)]
     decoded_instruction_data_cache: Arc<OnceLock<Arc<DecodedInstructionData>>>,
     operand_type_hints_cache: Arc<OnceLock<Option<Arc<[u8]>>>>,
@@ -689,6 +820,7 @@ impl Program {
             root_callable_bindings: Vec::new(),
             exported_callables: Vec::new(),
             ret_cleanups: Vec::new(),
+            fragment_entries: Vec::new(),
             decoded_instruction_data_cache: Arc::new(OnceLock::new()),
             operand_type_hints_cache: Arc::new(OnceLock::new()),
         }
@@ -715,6 +847,7 @@ impl Program {
             root_callable_bindings: Vec::new(),
             exported_callables: Vec::new(),
             ret_cleanups: Vec::new(),
+            fragment_entries: Vec::new(),
             decoded_instruction_data_cache: Arc::new(OnceLock::new()),
             operand_type_hints_cache: Arc::new(OnceLock::new()),
         }
@@ -742,6 +875,7 @@ impl Program {
             root_callable_bindings: Vec::new(),
             exported_callables: Vec::new(),
             ret_cleanups: Vec::new(),
+            fragment_entries: Vec::new(),
             decoded_instruction_data_cache: Arc::new(OnceLock::new()),
             operand_type_hints_cache: Arc::new(OnceLock::new()),
         }
@@ -857,6 +991,372 @@ impl Program {
         self
     }
 
+    /// Appended entries in append order. Empty for every program that never
+    /// merged a fragment.
+    pub fn fragment_entries(&self) -> &[FragmentEntry] {
+        &self.fragment_entries
+    }
+
+    /// Resolves a prototype id to its append record, when it is a synthetic
+    /// fragment entry.
+    pub fn fragment_entry(&self, prototype_id: u32) -> Option<&FragmentEntry> {
+        self.fragment_entries
+            .iter()
+            .find(|entry| entry.prototype_id == prototype_id)
+    }
+
+    /// Merges `fragment` into this program and returns a new immutable program
+    /// whose id space extends this one. `self` is untouched.
+    ///
+    /// `fragment_locals` is the frame size the fragment's root statement list
+    /// expects (the compiler's `CompiledProgram::locals`), not
+    /// `fragment.local_count`. Everything appended is numbered after the
+    /// parent's ids, so every pre-existing prototype/script/constant/import id
+    /// and code ip keeps its value.
+    pub fn append_fragment(
+        &self,
+        fragment: Program,
+        fragment_locals: usize,
+        label: Option<&str>,
+        budget: &FragmentBudget,
+    ) -> Result<AppendedProgram, AppendError> {
+        let parent_entries = self.fragment_entries.clone();
+        let appended_entries =
+            parent_entries
+                .len()
+                .checked_add(1)
+                .ok_or(AppendError::BudgetExceeded {
+                    what: "entries",
+                    requested: usize::MAX,
+                    limit: budget.max_entries,
+                })?;
+        if appended_entries > budget.max_entries {
+            return Err(AppendError::BudgetExceeded {
+                what: "entries",
+                requested: appended_entries,
+                limit: budget.max_entries,
+            });
+        }
+        let mut appended_code_bytes = fragment.code.len();
+        let mut appended_prototypes = fragment
+            .callable_prototypes
+            .len()
+            .checked_add(1)
+            .ok_or(AppendError::ProgramTooLarge("callable prototypes"))?;
+        let mut appended_constants = fragment.constants.len();
+        for entry in &parent_entries {
+            appended_code_bytes = appended_code_bytes.checked_add(entry.code.len()).ok_or(
+                AppendError::BudgetExceeded {
+                    what: "appended code bytes",
+                    requested: usize::MAX,
+                    limit: budget.max_appended_code_bytes,
+                },
+            )?;
+            appended_prototypes = appended_prototypes
+                .checked_add(entry.prototypes.len().saturating_add(1))
+                .ok_or(AppendError::ProgramTooLarge("callable prototypes"))?;
+            appended_constants = appended_constants
+                .checked_add(entry.constants.len())
+                .ok_or(AppendError::BudgetExceeded {
+                    what: "appended constants",
+                    requested: usize::MAX,
+                    limit: budget.max_appended_constants,
+                })?;
+        }
+        if appended_code_bytes > budget.max_appended_code_bytes {
+            return Err(AppendError::BudgetExceeded {
+                what: "appended code bytes",
+                requested: appended_code_bytes,
+                limit: budget.max_appended_code_bytes,
+            });
+        }
+        if appended_prototypes > budget.max_appended_prototypes {
+            return Err(AppendError::BudgetExceeded {
+                what: "appended prototypes",
+                requested: appended_prototypes,
+                limit: budget.max_appended_prototypes,
+            });
+        }
+        if appended_constants > budget.max_appended_constants {
+            return Err(AppendError::BudgetExceeded {
+                what: "appended constants",
+                requested: appended_constants,
+                limit: budget.max_appended_constants,
+            });
+        }
+
+        let delta_code = u32::try_from(self.code.len())
+            .map_err(|_| AppendError::ProgramTooLarge("code length"))?;
+        let delta_const = u32::try_from(self.constants.len())
+            .map_err(|_| AppendError::ProgramTooLarge("constant count"))?;
+        let delta_import = u16::try_from(self.imports.len())
+            .map_err(|_| AppendError::ProgramTooLarge("host import count"))?;
+        let delta_proto = u32::try_from(self.callable_prototypes.len())
+            .map_err(|_| AppendError::ProgramTooLarge("callable prototype count"))?;
+        let delta_script = u32::try_from(self.script_functions.len())
+            .map_err(|_| AppendError::ProgramTooLarge("script function count"))?;
+
+        // Root frame size: the caller-declared locals, the fragment's own
+        // inferred/declared count, and every relocated root callable binding,
+        // bounded by the same ceiling the VM applies to constructed frames.
+        let max_binding_slot = fragment
+            .root_callable_bindings
+            .iter()
+            .map(|binding| binding.local_slot as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let entry_locals = fragment_locals
+            .max(fragment.local_count)
+            .max(max_binding_slot);
+        if entry_locals > MAX_FRAME_LOCAL_COUNT {
+            return Err(AppendError::FrameLocalLimit {
+                requested: entry_locals,
+                limit: MAX_FRAME_LOCAL_COUNT,
+            });
+        }
+
+        // The fragment's root statement list is the `prototype_id: None`
+        // region starting at ip 0 (codegen emits it first).
+        let fragment_root_end = fragment
+            .function_regions
+            .iter()
+            .find(|region| region.prototype_id.is_none() && region.start_ip == 0)
+            .map(|region| region.end_ip)
+            .unwrap_or_else(|| fragment.code.len() as u32);
+        let entry_end = fragment_root_end
+            .checked_add(delta_code)
+            .ok_or(AppendError::ProgramTooLarge("fragment root region end"))?;
+
+        let relocated_code = relocate_fragment_code(
+            &fragment,
+            delta_code,
+            delta_const,
+            delta_proto,
+            delta_import,
+        )?;
+        let relocated_code_len = u32::try_from(relocated_code.len())
+            .map_err(|_| AppendError::ProgramTooLarge("fragment code length"))?;
+
+        let mut code = self.code.clone();
+        code.extend(relocated_code);
+        if code.len() > u32::MAX as usize {
+            return Err(AppendError::ProgramTooLarge("merged code length"));
+        }
+
+        let mut constants = self.constants.clone();
+        constants.extend(fragment.constants.iter().cloned());
+
+        let mut imports = self.imports.clone();
+        imports.extend(fragment.imports.iter().cloned());
+
+        // Host import schemas: an empty side means "legacy name/arity only".
+        // Pad each side to its own import count before concatenating so that
+        // `execute_host_call`'s slot indexing stays aligned with `imports`.
+        let parent_schemas = if self.host_import_schemas.is_empty() {
+            vec![None; self.imports.len()]
+        } else {
+            self.host_import_schemas.clone()
+        };
+        let fragment_schemas = if fragment.host_import_schemas.is_empty() {
+            vec![None; fragment.imports.len()]
+        } else {
+            fragment.host_import_schemas.clone()
+        };
+        let mut host_import_schemas = parent_schemas;
+        host_import_schemas.extend(fragment_schemas);
+        if host_import_schemas.iter().all(Option::is_none) {
+            // Preserve legacy "no schema table" representation exactly.
+            host_import_schemas.clear();
+        }
+
+        let mut script_functions = self.script_functions.clone();
+        for function in &fragment.script_functions {
+            script_functions.push(ScriptFunction {
+                entry_ip: function
+                    .entry_ip
+                    .checked_add(delta_code)
+                    .ok_or(AppendError::ProgramTooLarge("script function entry ip"))?,
+                end_ip: function
+                    .end_ip
+                    .checked_add(delta_code)
+                    .ok_or(AppendError::ProgramTooLarge("script function end ip"))?,
+            });
+        }
+
+        let mut callable_prototypes = self.callable_prototypes.clone();
+        for prototype in &fragment.callable_prototypes {
+            let mut relocated = prototype.clone();
+            match relocated.target {
+                CallableTarget::ScriptFunction(id) => {
+                    if id as usize >= fragment.script_functions.len() {
+                        return Err(AppendError::InvalidCallablePrototype(id));
+                    }
+                    relocated.target =
+                        CallableTarget::ScriptFunction(id.checked_add(delta_script).ok_or(
+                            AppendError::ProgramTooLarge("script function prototype target"),
+                        )?);
+                }
+                CallableTarget::HostImport(index) => {
+                    // Builtin call ids are immutable; only host slots rebase.
+                    relocated.target = CallableTarget::HostImport(
+                        relocate_host_call_index(index, delta_import).map_err(|index| {
+                            AppendError::IndexOverflow {
+                                what: "host import call index",
+                                index: u64::from(index),
+                            }
+                        })?,
+                    );
+                }
+            }
+            callable_prototypes.push(relocated);
+        }
+
+        // The synthetic zero-arity entry script function and prototype go
+        // after every fragment-owned id.
+        let entry_script_id = u32::try_from(script_functions.len())
+            .map_err(|_| AppendError::ProgramTooLarge("script function count"))?;
+        script_functions.push(ScriptFunction {
+            entry_ip: delta_code,
+            end_ip: entry_end,
+        });
+        let entry_prototype_id = u32::try_from(callable_prototypes.len())
+            .map_err(|_| AppendError::ProgramTooLarge("callable prototype count"))?;
+        callable_prototypes.push(CallablePrototype {
+            kind: CallableKind::FunctionItem,
+            target: CallableTarget::ScriptFunction(entry_script_id),
+            arity: 0,
+            frame_local_count: entry_locals,
+            parameter_slots: Vec::new(),
+            capture_source_slots: Vec::new(),
+            capture_slots: Vec::new(),
+            capture_modes: Vec::new(),
+            self_slot: None,
+            schema: None,
+        });
+
+        let mut function_regions = self.function_regions.clone();
+        for region in &fragment.function_regions {
+            function_regions.push(FunctionRegion {
+                start_ip: region
+                    .start_ip
+                    .checked_add(delta_code)
+                    .ok_or(AppendError::ProgramTooLarge("function region start ip"))?,
+                end_ip: region
+                    .end_ip
+                    .checked_add(delta_code)
+                    .ok_or(AppendError::ProgramTooLarge("function region end ip"))?,
+                prototype_id: match region.prototype_id {
+                    Some(id) => Some(
+                        id.checked_add(delta_proto)
+                            .ok_or(AppendError::ProgramTooLarge("function region prototype id"))?,
+                    ),
+                    None => None,
+                },
+            });
+        }
+
+        let mut ret_cleanups = self.ret_cleanups.clone();
+        for plan in &fragment.ret_cleanups {
+            let mut relocated = plan.clone();
+            relocated.site = relocated
+                .site
+                .checked_add(delta_code)
+                .ok_or(AppendError::ProgramTooLarge("cleanup site"))?;
+            ret_cleanups.push(relocated);
+        }
+
+        let mut named_struct_decls = self.named_struct_decls.clone();
+        for (name, decl) in &fragment.named_struct_decls {
+            match named_struct_decls.get(name) {
+                Some(existing) if existing != decl => {
+                    return Err(AppendError::NamedStructConflict(name.as_str().into()));
+                }
+                Some(_) => {}
+                None => {
+                    named_struct_decls.insert(name.clone(), decl.clone());
+                }
+            }
+        }
+
+        let mut type_map = self.type_map.clone();
+        if let Some(fragment_map) = &fragment.type_map {
+            let merged = type_map.get_or_insert_with(|| TypeMap {
+                strict_types: fragment_map.strict_types,
+                ..TypeMap::default()
+            });
+            for (ip, types) in &fragment_map.operand_types {
+                let shifted = (*ip as u64)
+                    .checked_add(u64::from(delta_code))
+                    .ok_or(AppendError::ProgramTooLarge("operand hint offset"))?;
+                merged.operand_types.insert(shifted as usize, *types);
+            }
+        }
+
+        let debug = fragment.debug.as_ref().map(|info| {
+            let mut shifted = info.clone();
+            for line in &mut shifted.lines {
+                line.offset = line.offset.saturating_add(delta_code);
+            }
+            shifted
+        });
+
+        let entry_bindings = fragment
+            .root_callable_bindings
+            .iter()
+            .map(|binding| {
+                Ok(RootCallableBinding {
+                    local_slot: binding.local_slot,
+                    prototype_id: binding.prototype_id.checked_add(delta_proto).ok_or(
+                        AppendError::ProgramTooLarge("root callable binding prototype id"),
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>, AppendError>>()?;
+
+        let constants_end = u32::try_from(constants.len())
+            .map_err(|_| AppendError::ProgramTooLarge("constant count"))?;
+        let code_end = delta_code
+            .checked_add(relocated_code_len)
+            .ok_or(AppendError::ProgramTooLarge("merged code length"))?;
+        let mut fragment_entries = parent_entries;
+        fragment_entries.push(FragmentEntry {
+            prototype_id: entry_prototype_id,
+            prototypes: delta_proto..entry_prototype_id,
+            constants: delta_const..constants_end,
+            code: delta_code..code_end,
+            local_count: entry_locals,
+            root_callable_bindings: entry_bindings,
+            debug,
+            label: label.map(Into::into),
+        });
+
+        let program = Program {
+            constants,
+            code,
+            local_count: self.local_count,
+            imports,
+            host_import_schemas,
+            named_struct_decls,
+            debug: self.debug.clone(),
+            type_map,
+            script_functions,
+            callable_prototypes,
+            function_regions,
+            root_callable_bindings: self.root_callable_bindings.clone(),
+            exported_callables: self.exported_callables.clone(),
+            ret_cleanups,
+            fragment_entries,
+            decoded_instruction_data_cache: Arc::new(OnceLock::new()),
+            operand_type_hints_cache: Arc::new(OnceLock::new()),
+        };
+        let entry = program
+            .fragment_entries
+            .last()
+            .cloned()
+            .expect("fragment entry pushed above");
+        Ok(AppendedProgram { program, entry })
+    }
+
     #[allow(dead_code)]
     pub(crate) fn shared_decoded_instruction_data(&self) -> Arc<DecodedInstructionData> {
         Arc::clone(
@@ -871,6 +1371,118 @@ impl Program {
             .get_or_init(|| build_operand_type_hints(self.code.len(), self.type_map.as_ref()))
             .clone()
     }
+}
+
+/// Rebases one host-import call index for an appended fragment.
+///
+/// Builtin ids live in `0xFF8C..=0xFFFF` and are immutable; host slots are
+/// dense below that range and move by the parent's import count. A relocation
+/// that would collide with the builtin range is rejected rather than silently
+/// reinterpreting the call.
+fn relocate_host_call_index(index: u16, delta_import: u16) -> Result<u16, u16> {
+    if index >= FIRST_BUILTIN_CALL_INDEX {
+        return Ok(index);
+    }
+    let relocated = u32::from(index) + u32::from(delta_import);
+    if relocated >= u32::from(FIRST_BUILTIN_CALL_INDEX) {
+        return Err(relocated as u16);
+    }
+    Ok(relocated as u16)
+}
+
+fn relocate_fragment_code(
+    fragment: &Program,
+    delta_code: u32,
+    delta_const: u32,
+    delta_proto: u32,
+    delta_import: u16,
+) -> Result<Vec<u8>, AppendError> {
+    let code = &fragment.code;
+
+    // Jump targets in the fragment are absolute fragment-local ips, so a
+    // valid target must both stay inside this code and land on an instruction
+    // boundary this walker can produce.
+    let mut starts = vec![false; code.len()];
+    let mut ip = 0usize;
+    while ip < code.len() {
+        starts[ip] = true;
+        let opcode =
+            OpCode::try_from(code[ip]).map_err(|_| AppendError::InvalidOpcode(code[ip]))?;
+        let next = ip
+            .checked_add(1 + opcode.operand_len())
+            .ok_or(AppendError::TruncatedCode)?;
+        if next > code.len() {
+            return Err(AppendError::TruncatedCode);
+        }
+        ip = next;
+    }
+
+    let mut out = Vec::with_capacity(code.len());
+    let mut ip = 0usize;
+    while ip < code.len() {
+        let opcode =
+            OpCode::try_from(code[ip]).map_err(|_| AppendError::InvalidOpcode(code[ip]))?;
+        let operand_len = opcode.operand_len();
+        let operands = &code[ip + 1..ip + 1 + operand_len];
+        out.push(code[ip]);
+        match opcode {
+            OpCode::Ldc => {
+                let index = u32::from_le_bytes(operands.try_into().expect("ldc operand"));
+                let shifted = u64::from(index) + u64::from(delta_const);
+                if shifted > u64::from(u32::MAX) {
+                    return Err(AppendError::IndexOverflow {
+                        what: "constant",
+                        index: shifted,
+                    });
+                }
+                out.extend_from_slice(&(shifted as u32).to_le_bytes());
+            }
+            OpCode::Br | OpCode::Brfalse => {
+                let target = u32::from_le_bytes(operands[..4].try_into().expect("branch target"));
+                if target as usize >= code.len() || !starts[target as usize] {
+                    return Err(AppendError::InvalidJumpTarget { target });
+                }
+                let shifted = u64::from(target) + u64::from(delta_code);
+                if shifted > u64::from(u32::MAX) {
+                    return Err(AppendError::IndexOverflow {
+                        what: "branch target",
+                        index: shifted,
+                    });
+                }
+                out.extend_from_slice(&(shifted as u32).to_le_bytes());
+            }
+            OpCode::Call => {
+                let index = u16::from_le_bytes(operands[..2].try_into().expect("call index"));
+                let relocated = relocate_host_call_index(index, delta_import).map_err(|index| {
+                    AppendError::IndexOverflow {
+                        what: "host import call index",
+                        index: u64::from(index),
+                    }
+                })?;
+                out.extend_from_slice(&relocated.to_le_bytes());
+                out.push(operands[2]);
+            }
+            OpCode::CallScript => {
+                let prototype_id =
+                    u32::from_le_bytes(operands[..4].try_into().expect("callscript prototype"));
+                if prototype_id as usize >= fragment.callable_prototypes.len() {
+                    return Err(AppendError::InvalidCallablePrototype(prototype_id));
+                }
+                let shifted = u64::from(prototype_id) + u64::from(delta_proto);
+                if shifted > u64::from(u32::MAX) {
+                    return Err(AppendError::IndexOverflow {
+                        what: "script prototype",
+                        index: shifted,
+                    });
+                }
+                out.extend_from_slice(&(shifted as u32).to_le_bytes());
+                out.push(operands[4]);
+            }
+            _ => out.extend_from_slice(operands),
+        }
+        ip += 1 + operand_len;
+    }
+    Ok(out)
 }
 
 #[allow(dead_code)]
