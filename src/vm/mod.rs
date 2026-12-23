@@ -71,6 +71,7 @@ use self::host_runtime::HostRuntime;
 pub use self::host_state::{HostStateError, HostStateMut, HostStateRef};
 use self::instance::{ExecutionFrame, FrameContinuation, Instance, QueuedCallable};
 pub use self::invocation::{Invocation, InvocationError, InvocationItem, InvocationPoll};
+use self::map_iter::MapIteratorState;
 pub use self::resource::ResourceCloseReason;
 use self::resource::{ResourceHandle, ResourceTable};
 use self::run_context::{InterruptMode, RunContext};
@@ -417,7 +418,13 @@ struct FragmentCallBaseline {
     call_depth: usize,
     active_local_base: usize,
     active_operand_stack_base: usize,
-    map_iterators_len: usize,
+    /// Depth of the first map-iterator frame the nested run may touch. Frames
+    /// at and above this index are moved into `map_iterator_frames` while the
+    /// fragment runs, so the nested loop cannot mutate (or drop) the host
+    /// iterator frame that is in flight, and the restore puts the exact slots
+    /// back instead of only trimming the vector length.
+    map_iterator_base: usize,
+    map_iterator_frames: Vec<Vec<Option<MapIteratorState>>>,
 }
 
 pub struct Vm {
@@ -1877,6 +1884,20 @@ impl Vm {
             .count()
     }
 
+    /// Recomputes `call_depth`, which is also the map-iterator frame index.
+    ///
+    /// Every live fragment-entry level adds one extra index above the plain
+    /// script depth. The host body of a dispatch bumped `call_depth` by one for
+    /// its own iterator frame, so a fragment that used the plain script depth
+    /// would land exactly on that frame and mutate the in-flight host iterator.
+    /// Each suspended fragment level therefore owns one reserved index, and all
+    /// frames it runs sit above the host's frame.
+    fn sync_call_depth(&mut self) {
+        self.instance.call_depth = self
+            .script_frame_depth()
+            .saturating_add(self.instance.fragment_call_depth);
+    }
+
     #[inline(always)]
     fn absolute_local_index(&self, index: u8) -> VmResult<usize> {
         let absolute = self
@@ -2392,7 +2413,7 @@ impl Vm {
                 });
                 self.instance.active_local_base_cache = local_base;
                 self.instance.active_operand_stack_base_cache = operand_stack_base;
-                self.instance.call_depth = self.script_frame_depth();
+                self.sync_call_depth();
                 self.instance.ip = function.entry_ip as usize;
                 self.charge_interrupt_tick()?;
                 Ok(ExecOutcome::Continue)
@@ -2581,7 +2602,7 @@ impl Vm {
             ));
         }
         if matches!(frame.continuation, FrameContinuation::Halt) {
-            self.instance.call_depth = self.script_frame_depth();
+            self.sync_call_depth();
             return Ok(ExecOutcome::Halted);
         }
 
@@ -2601,7 +2622,7 @@ impl Vm {
                 .expect("stack length checked above");
             self.drop_value_with_contract(value);
         }
-        self.instance.call_depth = self.script_frame_depth();
+        self.sync_call_depth();
 
         if frame.prototype_id.is_some() {
             let frame_end = checked_frame_end(frame.local_base, frame.local_count)?;
@@ -4257,6 +4278,7 @@ impl Vm {
         // A shutdown VM owns no dispatch and no suspended fragment level, so a
         // later `is_reusable`/reset check cannot inherit a leaked counter.
         self.instance.host_dispatch_depth = 0;
+        self.instance.host_borrow_depth = 0;
         self.instance.fragment_call_depth = 0;
         self.instance.shutdown = true;
     }
@@ -4404,7 +4426,7 @@ impl Vm {
                 self.drop_value_with_contract(value);
             }
         }
-        self.instance.call_depth = self.script_frame_depth();
+        self.sync_call_depth();
         self.instance.host_return = None;
         let _ = self.cancel_waiting_host_op();
         self.instance.last_yield_reason = None;
@@ -4416,7 +4438,7 @@ impl Vm {
     /// Restores the suspended outer-run state after a fragment invocation or
     /// its unwind. `abort_host_invocation` does not restore `ip`, so this must
     /// run on every path that entered a frame.
-    fn restore_fragment_baseline(&mut self, saved: &FragmentCallBaseline) {
+    fn restore_fragment_baseline(&mut self, saved: &mut FragmentCallBaseline) {
         self.instance.ip = saved.ip;
         self.instance.stack.truncate(saved.stack_len);
         self.instance.host_return = saved.host_return.clone();
@@ -4424,9 +4446,16 @@ impl Vm {
         self.instance.call_depth = saved.call_depth;
         self.instance.active_local_base_cache = saved.active_local_base;
         self.instance.active_operand_stack_base_cache = saved.active_operand_stack_base;
+        // The nested run may have grown, trimmed or overwritten iterator frames
+        // above the snapshot base (including the host dispatch frame that was
+        // in flight). Reinstall the exact slots, not just the old length: the
+        // in-flight host iterator keeps its position and its current key/value.
         self.instance
             .map_iterators
-            .truncate(saved.map_iterators_len);
+            .truncate(saved.map_iterator_base);
+        self.instance
+            .map_iterators
+            .append(&mut saved.map_iterator_frames);
     }
 
     /// The interpreter-only nested driver for a same-VM fragment invocation.
@@ -4579,9 +4608,12 @@ impl Vm {
     /// the caller's `ip`, frame list, local slots, owned callables and
     /// in-flight host slot table all keep their identities, and only the
     /// program-derived backend caches are rebound. It never resets the
-    /// instance or invalidates callback registries. Native/JIT dispatch is the
-    /// one state that cannot install, because compiled code embeds offsets and
-    /// constant addresses from the old program. Returns the new entry record.
+    /// instance or invalidates callback registries. Neither a stack-borrowed
+    /// dispatch nor a stack-detached one is refused here: install touches no
+    /// interpreter stack state, so only *entry* is gated on the dispatch kind.
+    /// Native/JIT dispatch is the one state that cannot install, because
+    /// compiled code embeds offsets and constant addresses from the old
+    /// program. Returns the new entry record.
     pub fn install_appended_program(
         &mut self,
         appended: AppendedProgram,
@@ -4672,22 +4704,32 @@ impl Vm {
     /// * **Halted** — no frames (a completed run popped its root) or exactly
     ///   the pristine root `Halt` frame (never started / reset). This is the
     ///   state `start_callable` accepts.
-    /// * **Host dispatch** — a host function is executing
-    ///   (`instance.host_dispatch_depth > 0`), so the live frames, the
-    ///   operand-stack tail and the instruction pointer describe a *suspended
-    ///   call site* rather than an arbitrary interpreter state. That is the
-    ///   boundary `eval`/`Function`/`load` need: the host function appends a
-    ///   fragment and runs it while the enclosing script waits inside its own
-    ///   `Call`.
+    /// * **Stack-detached host dispatch** — a host function whose call
+    ///   operands were moved off the operand stack (`Dynamic`/`Static` and
+    ///   owned dispatch) is executing (`instance.host_dispatch_depth > 0`), so
+    ///   the live frames, the operand-stack tail and the instruction pointer
+    ///   describe a *suspended call site* rather than an arbitrary interpreter
+    ///   state. That is the boundary `eval`/`Function`/`load` need: the host
+    ///   function appends a fragment and runs it while the enclosing script
+    ///   waits inside its own `Call`.
     ///
     /// Any other live-frame state is rejected with a typed [`VmError`]: a
     /// pending host operation, a callable stream completion, native/JIT
-    /// dispatch, or a foreign frame stack outside a dispatch boundary.
+    /// dispatch, a foreign frame stack outside a dispatch boundary, or a host
+    /// body that is still borrowing the operand stack (`host_borrow_depth > 0`
+    /// — builtin raw-stack composition and `StackDynamic`/`StackStatic`
+    /// dispatch). In the last case a nested run would push into the vector the
+    /// host's argument slice points at, so the entry is refused rather than
+    /// allowed to alias it.
     ///
     /// The suspended outer state is saved and restored
     /// ([`FragmentCallBaseline`]), the fragment frame is a `ReturnToHost` frame
     /// (no new frame kind), and the private nested driver keeps `OutOfFuel` /
     /// `EpochDeadlineReached` exact instead of collapsing them into `Yielded`.
+    /// The nested run's `call_depth` sits one index above the host dispatch's
+    /// own iterator frame, and the frames the nested run could touch are moved
+    /// into the baseline and reinstalled exactly on every exit path, so an
+    /// in-flight host map iterator is neither overwritten nor dropped.
     /// Nesting is bounded by [`Vm::max_fragment_call_depth`] independently of
     /// fuel; fuel, epoch and the per-frame local budget are the VM's own
     /// shared limits, and program growth is bounded by the append budget.
@@ -4706,6 +4748,16 @@ impl Vm {
     /// Admission checks for [`Vm::call_fragment_entry`]: every check that can
     /// reject the call, with no mutation.
     fn admit_fragment_entry(&mut self, prototype_id: u32, args: &[Value]) -> VmResult<()> {
+        // Checked before anything that could touch the operand stack: a host
+        // body holding a live borrow of it (builtin raw-stack composition,
+        // `StackDynamic`/`StackStatic` dispatch) must be refused up front, so
+        // no nested VM work can push into the vector its argument slice points
+        // at.
+        if self.instance.host_borrow_depth > 0 {
+            return Err(VmError::InvalidFrameState(
+                "fragment call inside stack-borrowed host dispatch",
+            ));
+        }
         self.ensure_scope_ready()?;
         if self.instance.shutdown {
             return Err(VmError::InvalidFrameState("vm is shut down"));
@@ -4770,7 +4822,15 @@ impl Vm {
     /// The save/nested-run/restore half of a fragment entry whose admission
     /// checks already passed.
     fn run_admitted_fragment_entry(&mut self, prototype_id: u32) -> VmResult<Value> {
-        let saved = FragmentCallBaseline {
+        // Iterator frames at and above this index belong to the suspended host
+        // dispatch (its body bumped `call_depth` by one for its own frame) and
+        // are moved out while the nested run is live, so the fragment can
+        // neither overwrite nor drop the in-flight host iterator.
+        let map_iterator_base = self
+            .instance
+            .call_depth
+            .min(self.instance.map_iterators.len());
+        let mut saved = FragmentCallBaseline {
             ip: self.instance.ip,
             stack_len: self.instance.stack.len(),
             frame_len: self.instance.execution_frames.len(),
@@ -4779,7 +4839,8 @@ impl Vm {
             call_depth: self.instance.call_depth,
             active_local_base: self.instance.active_local_base_cache,
             active_operand_stack_base: self.instance.active_operand_stack_base_cache,
-            map_iterators_len: self.instance.map_iterators.len(),
+            map_iterator_base,
+            map_iterator_frames: self.instance.map_iterators.split_off(map_iterator_base),
         };
         let stack_base = saved.stack_len;
         let frame_base = saved.frame_len;
@@ -4787,7 +4848,7 @@ impl Vm {
         let callable = match self.fragment_callable(prototype_id) {
             Ok(callable) => callable,
             Err(error) => {
-                self.restore_fragment_baseline(&saved);
+                self.restore_fragment_baseline(&mut saved);
                 return Err(error);
             }
         };
@@ -4798,13 +4859,13 @@ impl Vm {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.abort_host_invocation(stack_base, frame_base);
-                self.restore_fragment_baseline(&saved);
+                self.restore_fragment_baseline(&mut saved);
                 return Err(error);
             }
         };
         if !matches!(outcome, ExecOutcome::Continue) {
             self.abort_host_invocation(stack_base, frame_base);
-            self.restore_fragment_baseline(&saved);
+            self.restore_fragment_baseline(&mut saved);
             return Err(VmError::InvalidFrameState(
                 "re-entrant fragment did not enter its frame",
             ));
@@ -4819,7 +4880,7 @@ impl Vm {
             Ok(VmStatus::Halted) if frames_at_baseline => {
                 let value = self.instance.host_return.take().unwrap_or(Value::Null);
                 self.instance.stack.truncate(stack_base);
-                self.restore_fragment_baseline(&saved);
+                self.restore_fragment_baseline(&mut saved);
                 Ok(value)
             }
             Ok(_) => {
@@ -4827,7 +4888,7 @@ impl Vm {
                 // the outer instruction pointer already points past the host
                 // call's operands, so a re-execution would duplicate effects.
                 self.abort_host_invocation(stack_base, frame_base);
-                self.restore_fragment_baseline(&saved);
+                self.restore_fragment_baseline(&mut saved);
                 Err(VmError::InvalidFrameState(
                     "re-entrant fragment did not complete",
                 ))
@@ -4836,7 +4897,7 @@ impl Vm {
                 // Fuel/epoch exhaustion keeps its original payload; the outer
                 // state is restored so the host contract still holds.
                 self.abort_host_invocation(stack_base, frame_base);
-                self.restore_fragment_baseline(&saved);
+                self.restore_fragment_baseline(&mut saved);
                 Err(error)
             }
         }

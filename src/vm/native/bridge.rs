@@ -1562,7 +1562,7 @@ pub(crate) extern "C" fn pd_vm_native_restore_virtual_frame(
         });
         vm.instance.active_local_base_cache = local_base;
         vm.instance.active_operand_stack_base_cache = operand_stack_base;
-        vm.instance.call_depth = vm.script_frame_depth();
+        vm.sync_call_depth();
         vm.instance.ip = resume_ip;
         Ok(STATUS_CONTINUE)
     })
