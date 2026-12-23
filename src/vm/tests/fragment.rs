@@ -1364,3 +1364,356 @@ fn fragment_reentrant_nested_run_keeps_captures_alive() {
     );
     assert!(vm.instance.shared_capture_slots.contains(&0));
 }
+
+// ---------------------------------------------------------------------------
+// Stage B hardening: dispatch admission and host iterator isolation
+//
+// A host call may only re-enter the VM when its dispatch is stack-detached, and
+// even then the fragment's iterator frames must sit above the in-flight host
+// dispatch's own iterator frame and restore it slot for slot.
+// ---------------------------------------------------------------------------
+
+/// What one host call observed around a nested fragment run.
+struct HostIteratorObservation {
+    host_depth: usize,
+    dispatch_depth_before: u32,
+    borrow_depth_before: u32,
+    /// Slot count of the host's own iterator frame on both sides of the run.
+    /// The fragment must not add (or remove) slots there, which is what a
+    /// colliding iterator depth looks like even when the host's own slot id is
+    /// not reused by the guest loop.
+    host_frame_slots_before: usize,
+    host_frame_slots_after: usize,
+    iterators_len_before: usize,
+    iterators_len_after: usize,
+    host_slot_live_after: bool,
+    /// The host's slot still owns the host's map, not the fragment's.
+    host_owner_preserved: bool,
+    fragment_value: Option<Value>,
+    fragment_error: Option<String>,
+    /// The host's next entry, advanced *after* the nested run. `None` means the
+    /// fragment clobbered or dropped the host iterator.
+    host_next_entry: Option<(Value, Value)>,
+}
+
+/// Detached (`Dynamic`) host call that owns a live map iterator at its own
+/// iterator depth, then runs a fragment that creates, advances and closes
+/// iterators of its own.
+struct HostIteratorIsolatingFunction {
+    source: &'static str,
+    observed: Arc<Mutex<Vec<HostIteratorObservation>>>,
+}
+
+impl HostFunction for HostIteratorIsolatingFunction {
+    fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        let host_depth = vm.instance.call_depth;
+        let map = match Value::map(vec![
+            (Value::string("first"), Value::Int(1)),
+            (Value::string("second"), Value::Int(3)),
+        ]) {
+            Value::Map(map) => map,
+            _ => unreachable!("map literal"),
+        };
+        vm.init_map_iterator(0, map.clone())?;
+        assert!(vm.advance_map_iterator(0)?, "host iterator first entry");
+        // Consume the first entry; the iterator stays positioned on it.
+        let _ = vm.take_map_iterator_key(0)?;
+        let _ = vm.take_map_iterator_value(0)?;
+        let host_frame_slots_before = vm
+            .instance
+            .map_iterators
+            .get(host_depth)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let iterators_len_before = vm.instance.map_iterators.len();
+        let dispatch_depth_before = vm.instance.host_dispatch_depth;
+        let borrow_depth_before = vm.instance.host_borrow_depth;
+
+        let compiled =
+            crate::compile_source_with_flavor(self.source, crate::SourceFlavor::RustScript)
+                .expect("fragment source should compile");
+        let entry = vm
+            .append_compiled_fragment(compiled, Some("iter"))
+            .map_err(fragment_frame_error)?;
+        let (fragment_value, fragment_error) = match vm.call_fragment_entry(entry.prototype_id, &[])
+        {
+            Ok(value) => (Some(value), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+
+        let iterators_len_after = vm.instance.map_iterators.len();
+        let host_frame_slots_after = vm
+            .instance
+            .map_iterators
+            .get(host_depth)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let host_slot_live_after = vm
+            .instance
+            .map_iterators
+            .get(host_depth)
+            .and_then(|frame| frame.first())
+            .is_some_and(Option::is_some);
+        let host_owner_preserved = vm
+            .instance
+            .map_iterators
+            .get(host_depth)
+            .and_then(|frame| frame.first())
+            .and_then(Option::as_ref)
+            .is_some_and(|state| Arc::ptr_eq(state.publication_roots().0, &map));
+        let host_next_entry = if host_owner_preserved && vm.advance_map_iterator(0)? {
+            Some((vm.take_map_iterator_key(0)?, vm.take_map_iterator_value(0)?))
+        } else {
+            None
+        };
+        self.observed
+            .lock()
+            .expect("observed lock")
+            .push(HostIteratorObservation {
+                host_depth,
+                dispatch_depth_before,
+                borrow_depth_before,
+                host_frame_slots_before,
+                host_frame_slots_after,
+                iterators_len_before,
+                iterators_len_after,
+                host_slot_live_after,
+                host_owner_preserved,
+                fragment_value,
+                fragment_error,
+                host_next_entry,
+            });
+        Ok(CallOutcome::Return(CallReturn::one(Value::Int(0))))
+    }
+}
+
+fn run_iterator_isolating_host(source: &'static str) -> HostIteratorObservation {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut vm = Vm::new(single_import_parent_program("test::iter_host"));
+    vm.bind_function(
+        "test::iter_host",
+        Box::new(HostIteratorIsolatingFunction {
+            source,
+            observed: Arc::clone(&observed),
+        }),
+    );
+    assert_eq!(
+        vm.run().expect("host iterator call must complete"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), &[Value::Int(0)], "the host returned its result");
+    assert_eq!(vm.instance.host_dispatch_depth, 0);
+    assert_eq!(vm.instance.host_borrow_depth, 0);
+    observed
+        .lock()
+        .expect("observed lock")
+        .pop()
+        .expect("one host dispatch")
+}
+
+fn assert_host_iterator_isolated(observed: &HostIteratorObservation) {
+    assert_eq!(
+        observed.host_depth, 1,
+        "the host frame is one above the caller"
+    );
+    assert_eq!(
+        observed.dispatch_depth_before, 1,
+        "detached dispatch raises the re-entry boundary"
+    );
+    assert_eq!(
+        observed.borrow_depth_before, 0,
+        "detached dispatch borrows no operand stack"
+    );
+    assert!(
+        observed.host_slot_live_after,
+        "the in-flight host iterator survived the nested run"
+    );
+    assert!(
+        observed.host_owner_preserved,
+        "the host frame still owns the host's map, not the fragment's"
+    );
+    assert_eq!(
+        observed.host_frame_slots_after, observed.host_frame_slots_before,
+        "the fragment did not add or remove slots in the host's iterator frame"
+    );
+    assert_eq!(
+        observed.iterators_len_after, observed.iterators_len_before,
+        "the nested run's iterator frames were removed"
+    );
+    assert_eq!(
+        observed.host_next_entry,
+        Some((Value::string("second"), Value::Int(3))),
+        "the host iterator kept its position across the nested run"
+    );
+}
+
+#[test]
+fn fragment_reentrant_host_iterator_frame_is_isolated_on_success() {
+    let observed = run_iterator_isolating_host(
+        "let values: map<int> = {a: 1, b: 9}; \
+         let mut total = 0; \
+         for (key: string, value: int) in &values { total = total + value; } \
+         total;",
+    );
+    assert_eq!(
+        observed.fragment_value,
+        Some(Value::Int(10)),
+        "the fragment created, advanced and closed its own iterators"
+    );
+    assert!(observed.fragment_error.is_none());
+    assert_host_iterator_isolated(&observed);
+}
+
+#[test]
+fn fragment_reentrant_host_iterator_frame_is_isolated_on_error() {
+    let observed = run_iterator_isolating_host(
+        "let values: map<int> = {a: 1, b: 9}; \
+         for (key: string, value: int) in &values { \
+             let zero: int = 0; \
+             let failure: int = 1 / zero; \
+         }",
+    );
+    assert!(
+        observed
+            .fragment_error
+            .as_deref()
+            .is_some_and(|error| error.contains("division by zero")),
+        "the failing fragment kept its error, got {:?}",
+        observed.fragment_error
+    );
+    assert_host_iterator_isolated(&observed);
+}
+
+/// Observation from one stack-borrowed host dispatch that tried to re-enter.
+struct StackBorrowObservation {
+    dispatch_depth: u32,
+    borrow_depth: u32,
+    arg_before: Vec<Value>,
+    arg_after: Vec<Value>,
+    error: String,
+}
+
+/// `StackDynamic` host call: the argument slice aliases the live operand stack,
+/// so the fragment seam must refuse re-entry instead of letting a nested run
+/// push into that vector.
+struct StackBorrowReentryHost {
+    entry_id: u32,
+    observed: Arc<Mutex<Vec<StackBorrowObservation>>>,
+}
+
+impl crate::vm::host::HostStackFunction for StackBorrowReentryHost {
+    fn call(&mut self, vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+        let dispatch_depth = vm.instance.host_dispatch_depth;
+        let borrow_depth = vm.instance.host_borrow_depth;
+        let arg_before = args.to_vec();
+        // The rejection must happen before any VM work touches the operand
+        // stack, so the borrowed arguments are still readable afterwards.
+        let error = vm
+            .call_fragment_entry(self.entry_id, &[])
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        let arg_after = args.to_vec();
+        self.observed
+            .lock()
+            .expect("observed lock")
+            .push(StackBorrowObservation {
+                dispatch_depth,
+                borrow_depth,
+                arg_before,
+                arg_after,
+                error,
+            });
+        Ok(CallOutcome::Return(CallReturn::one(args[0].clone())))
+    }
+}
+
+/// A detached host body that panics mid-call.
+struct PanickingHost;
+
+impl HostFunction for PanickingHost {
+    fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        assert_eq!(vm.instance.host_dispatch_depth, 1, "boundary is raised");
+        assert_eq!(vm.instance.host_borrow_depth, 0, "no stack borrow");
+        panic!("host body panic");
+    }
+}
+
+#[test]
+fn fragment_reentrant_host_panic_clears_dispatch_markers() {
+    let mut vm = Vm::new(single_import_parent_program("test::panicking_host"));
+    vm.bind_function("test::panicking_host", Box::new(PanickingHost));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.run()));
+    assert!(outcome.is_err(), "the host panic is re-raised unchanged");
+    assert_eq!(
+        vm.instance.host_dispatch_depth, 0,
+        "a panicking host does not leave the re-entry boundary set"
+    );
+    assert_eq!(vm.instance.host_borrow_depth, 0);
+    assert_eq!(vm.instance.fragment_call_depth, 0);
+}
+
+#[test]
+fn fragment_reentrant_stack_borrowed_host_dispatch_is_rejected() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut code = BytecodeBuilder::new();
+    code.ldc(0);
+    code.call(0, 1);
+    code.ret();
+    let mut vm = Vm::new(
+        Program::with_imports_and_debug(
+            vec![Value::Int(21)],
+            code.finish(),
+            vec![HostImport {
+                name: "test::stack_host".to_owned(),
+                arity: 1,
+                return_type: ValueType::Int,
+            }],
+            None,
+        )
+        .with_local_count(0),
+    );
+    let entry = vm
+        .append_compiled_fragment(compile_fragment("1 + 1;"), Some("borrow"))
+        .expect("fragment append off the borrowed window");
+    vm.bind_stack_function(
+        "test::stack_host",
+        Box::new(StackBorrowReentryHost {
+            entry_id: entry.prototype_id,
+            observed: Arc::clone(&observed),
+        }),
+    );
+
+    assert_eq!(
+        vm.run().expect("the host completes after the refusal"),
+        VmStatus::Halted
+    );
+    assert_eq!(vm.stack(), &[Value::Int(21)]);
+    assert_eq!(vm.instance.host_borrow_depth, 0);
+    assert_eq!(vm.instance.host_dispatch_depth, 0);
+
+    let observed = observed.lock().expect("observed lock");
+    let observation = observed.first().expect("one host dispatch");
+    assert_eq!(
+        observation.borrow_depth, 1,
+        "the stack-borrowed window is marked"
+    );
+    assert_eq!(
+        observation.dispatch_depth, 0,
+        "stack-borrowed dispatch does not raise the re-entry boundary"
+    );
+    assert_eq!(
+        observation.error,
+        "invalid execution frame state: fragment call inside stack-borrowed host dispatch",
+        "a typed frame-state rejection, not an aliased re-entry"
+    );
+    assert_eq!(
+        observation.arg_after, observation.arg_before,
+        "the borrowed operand arguments were not touched"
+    );
+    assert_eq!(
+        vm.program.fragment_entries().len(),
+        1,
+        "the rejected entry never ran"
+    );
+}

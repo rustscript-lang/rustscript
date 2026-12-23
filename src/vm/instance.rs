@@ -77,10 +77,19 @@ pub(crate) struct Instance {
     pub(crate) active_operand_stack_base_cache: usize,
     pub(crate) call_depth: usize,
     pub(crate) run_depth: usize,
-    /// Nesting depth of host-function dispatch. Nonzero exactly while a host
-    /// function is running on this instance; the fragment seam admits re-entry
-    /// only at that boundary (`Vm::call_fragment_entry`).
+    /// Nesting depth of *stack-detached* host dispatch. Nonzero exactly while
+    /// a host function whose call operands no longer alias the live operand
+    /// stack (`Dynamic`/`Static` and owned dispatch) is running. The fragment
+    /// seam admits re-entry only at that boundary
+    /// (`Vm::call_fragment_entry`), because only there can a nested run use the
+    /// operand stack without invalidating the host's argument view.
     pub(crate) host_dispatch_depth: u32,
+    /// Nesting depth of host dispatch that keeps a live borrow of the operand
+    /// stack (builtin raw-stack composition, `StackDynamic`/`StackStatic`
+    /// dispatch). Nonzero exactly while such a borrow is live; re-entering the
+    /// VM there would alias the host's argument slice, so the fragment seam
+    /// rejects it with a typed frame-state error instead of admitting it.
+    pub(crate) host_borrow_depth: u32,
     /// Nesting depth of fragment-entry invocations. Each level suspends one
     /// outer run and drives a private interpreter loop, so this is also the
     /// Rust-stack recursion depth the fragment call-depth guard bounds.
@@ -136,6 +145,7 @@ impl Instance {
             max_script_call_depth: DEFAULT_MAX_SCRIPT_CALL_DEPTH,
             host_return: None,
             callback_publication_unresolved: false,
+            host_borrow_depth: 0,
             queued_callables: VecDeque::new(),
             completed_callable_results: VecDeque::new(),
             owned_callables: Vec::new(),
@@ -181,6 +191,7 @@ impl Instance {
         self.call_depth = 0;
         self.run_depth = 0;
         self.host_dispatch_depth = 0;
+        self.host_borrow_depth = 0;
         self.fragment_call_depth = 0;
         self.execution_frames.clear();
         self.execution_frames
@@ -209,6 +220,7 @@ impl Instance {
             || self.active_operand_stack_base_cache != 0
             || self.call_depth != 0
             || self.host_dispatch_depth != 0
+            || self.host_borrow_depth != 0
             || self.fragment_call_depth != 0
             || self.host_return.is_some()
             || self.callback_publication_unresolved

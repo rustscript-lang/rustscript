@@ -3459,32 +3459,66 @@ impl Vm {
         }
     }
 
-    /// Marks the host-dispatch boundary and runs one host call.
+    /// Runs one host call and keeps the dispatch-boundary markers exact.
     ///
-    /// `instance.host_dispatch_depth` is nonzero exactly while a host function
-    /// is executing. That is the only live-frame state the fragment seam
-    /// admits (`Vm::call_fragment_entry`), so the marker is maintained on every
-    /// path — success, typed error, and rejected outcome — and never across a
-    /// run boundary.
+    /// Two markers describe the boundary of a host body:
+    ///
+    /// * `instance.host_dispatch_depth` — a *stack-detached* host body is
+    ///   running (`Dynamic`/`Static` and owned dispatch). Its call operands no
+    ///   longer alias the live operand stack, so the fragment seam may admit a
+    ///   nested entry here.
+    /// * `instance.host_borrow_depth` — a host body holds a live borrow of the
+    ///   operand stack (builtin raw-stack composition, `StackDynamic`/
+    ///   `StackStatic` dispatch). Re-entering the VM there would alias that
+    ///   slice, so the seam must reject it.
+    ///
+    /// The per-dispatch helpers raise and lower the right marker; this wrapper
+    /// only restores both to their entry values, which makes the boundary
+    /// panic-safe without turning a host panic into an error. The unwind is
+    /// re-raised unchanged (the established host-panic contract) with the
+    /// markers cleared first, so a reset or a later admission check cannot
+    /// mistake a dead run for a live dispatch.
     pub(super) fn execute_host_call(
         &mut self,
         index: u16,
         argc_u8: u8,
         call_ip: usize,
     ) -> VmResult<HostCallExecOutcome> {
-        self.instance.host_dispatch_depth = self.instance.host_dispatch_depth.saturating_add(1);
-        // A panicking host function must not leave the boundary marker set: the
-        // unwind is re-raised unchanged (the established host-panic contract),
-        // but the marker is cleared first so a reset or a later admission check
-        // cannot mistake a dead run for a live dispatch.
+        let saved_dispatch_depth = self.instance.host_dispatch_depth;
+        let saved_borrow_depth = self.instance.host_borrow_depth;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.execute_host_call_inner(index, argc_u8, call_ip)
         }));
-        self.instance.host_dispatch_depth = self.instance.host_dispatch_depth.saturating_sub(1);
+        self.instance.host_dispatch_depth = saved_dispatch_depth;
+        self.instance.host_borrow_depth = saved_borrow_depth;
         match outcome {
             Ok(outcome) => outcome,
             Err(payload) => std::panic::resume_unwind(payload),
         }
+    }
+
+    /// Runs `body` with the stack-detached dispatch marker raised.
+    ///
+    /// Only dispatch whose call operands were moved off (or out of) the live
+    /// operand stack may use this: a host body running here is allowed to
+    /// append a fragment and invoke it on the same VM.
+    fn with_detached_host_dispatch<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        self.instance.host_dispatch_depth = self.instance.host_dispatch_depth.saturating_add(1);
+        let result = body(self);
+        self.instance.host_dispatch_depth = self.instance.host_dispatch_depth.saturating_sub(1);
+        result
+    }
+
+    /// Runs `body` with the live operand-stack borrow marker raised.
+    ///
+    /// The host body is reading a slice borrowed from `instance.stack`; a
+    /// nested run would push/truncate that vector under the slice. The marker
+    /// makes the fragment seam reject re-entry instead of aliasing it.
+    fn with_borrowed_host_dispatch<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        self.instance.host_borrow_depth = self.instance.host_borrow_depth.saturating_add(1);
+        let result = body(self);
+        self.instance.host_borrow_depth = self.instance.host_borrow_depth.saturating_sub(1);
+        result
     }
 
     fn execute_host_call_inner(
@@ -3714,14 +3748,13 @@ impl Vm {
             VmError::HostError("standard surface composition is not installed".to_string())
         })?;
         // Standard dispatch reads arguments from the current stack tail while mutating the VM.
-        // The composition must not mutate `self.instance.stack` until this borrowed slice is consumed.
-        let outcome = unsafe {
-            let args = std::slice::from_raw_parts_mut(
-                self.instance.stack.as_mut_ptr().add(arg_start),
-                argc,
-            );
-            composition.execute_builtin_call(self, builtin, args)
-        }?;
+        // The composition must not mutate `self.instance.stack` until this borrowed slice is consumed,
+        // so the boundary is marked non-reentrant: a nested fragment entry here is rejected.
+        let outcome = self.with_borrowed_host_dispatch(|vm| unsafe {
+            let args =
+                std::slice::from_raw_parts_mut(vm.instance.stack.as_mut_ptr().add(arg_start), argc);
+            composition.execute_builtin_call(vm, builtin, args)
+        })?;
 
         match outcome {
             CallOutcome::Return(values) => {
@@ -4158,11 +4191,15 @@ impl Vm {
                 .host_functions
                 .get_mut(resolved_index as usize)
                 .ok_or(VmError::InvalidCall(resolved_index))? as *mut VmHostFunction;
-        let outcome = unsafe {
+        // `Dynamic`/`Static` dispatch moved the caller's operand stack into
+        // `saved_stack`, so the argument slice no longer aliases the live
+        // stack. That makes this a legal re-entry boundary for the fragment
+        // seam: a host body may append a fragment and run it on this VM.
+        let outcome = self.with_detached_host_dispatch(|vm| unsafe {
             let args = &saved_stack[arg_start..];
             match &mut *function_ptr {
-                VmHostFunction::Dynamic(function) => function.call(self, args),
-                VmHostFunction::Static(function) => function(self, args),
+                VmHostFunction::Dynamic(function) => function.call(vm, args),
+                VmHostFunction::Static(function) => function(vm, args),
                 VmHostFunction::StackDynamic(_)
                 | VmHostFunction::StackStatic(_)
                 | VmHostFunction::ArgsDynamic(_)
@@ -4170,7 +4207,7 @@ impl Vm {
                 | VmHostFunction::ArgsStaticNonYielding(_)
                 | VmHostFunction::OwnedDynamic(_) => unreachable!(),
             }
-        };
+        });
         self.instance.call_depth = self.instance.call_depth.saturating_sub(1);
 
         let mut host_stack = std::mem::take(&mut self.instance.stack);
@@ -4328,8 +4365,16 @@ impl Vm {
         let args = saved_stack.split_off(arg_start);
         let (call_result, untaken) = {
             let mut call = OwnedHostCall::new(self, args);
+            // Owned dispatch drained the operands into the call, so the host
+            // body can re-enter the VM: the fragment seam admits a nested entry
+            // here. The marker is raised and lowered around the call itself,
+            // with the local `catch_unwind` keeping it exact on a panic.
+            call.vm().instance.host_dispatch_depth =
+                call.vm().instance.host_dispatch_depth.saturating_add(1);
             let call_result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| function.call(&mut call)));
+            call.vm().instance.host_dispatch_depth =
+                call.vm().instance.host_dispatch_depth.saturating_sub(1);
             let depth = call.vm().instance.call_depth;
             call.vm().instance.call_depth = depth.saturating_sub(1);
             // Values not taken by the host are kept for every failure path —
@@ -4586,13 +4631,12 @@ impl Vm {
                 .ok_or(VmError::InvalidCall(resolved_index))? as *mut VmHostFunction;
         // Stack-borrowed host functions opt into the same raw stack-tail borrowing model used
         // by builtin dispatch. They must not re-enter the VM or otherwise mutate `self.instance.stack`
-        // while the borrowed slice is alive.
-        let outcome = unsafe {
-            let args =
-                std::slice::from_raw_parts(self.instance.stack.as_ptr().add(arg_start), argc);
+        // while the borrowed slice is alive, which the boundary marker enforces as a typed rejection.
+        let outcome = self.with_borrowed_host_dispatch(|vm| unsafe {
+            let args = std::slice::from_raw_parts(vm.instance.stack.as_ptr().add(arg_start), argc);
             match &mut *function_ptr {
-                VmHostFunction::StackDynamic(function) => function.call(self, args),
-                VmHostFunction::StackStatic(function) => function(self, args),
+                VmHostFunction::StackDynamic(function) => function.call(vm, args),
+                VmHostFunction::StackStatic(function) => function(vm, args),
                 VmHostFunction::Dynamic(_)
                 | VmHostFunction::Static(_)
                 | VmHostFunction::ArgsDynamic(_)
@@ -4600,7 +4644,7 @@ impl Vm {
                 | VmHostFunction::ArgsStaticNonYielding(_)
                 | VmHostFunction::OwnedDynamic(_) => unreachable!(),
             }
-        };
+        });
         self.instance.call_depth = self.instance.call_depth.saturating_sub(1);
         let outcome = outcome?;
 
