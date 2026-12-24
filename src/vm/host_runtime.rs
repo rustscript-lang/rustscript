@@ -123,6 +123,10 @@ pub(crate) struct HostRuntime {
     /// register only the new suffix instead of failing closed on a slot the
     /// registry already knows.
     pub(crate) bound_registry: Option<crate::vm::HostFunctionRegistry>,
+    /// The import prefix `bound_registry` already bound positionally. An
+    /// append plans only the suffix against it, so already-bound slots (and
+    /// their legacy by-name resolution) are never re-planned.
+    pub(crate) bound_import_prefix: Option<crate::vm::host::BoundImportPrefix>,
     /// Ops submitted to the async host bridge (via `Vm::submit_host_future`)
     /// that are still pending. These route to the bridge's
     /// `poll_submitted_op` instead of a runtime-owned operation driver.
@@ -180,6 +184,7 @@ impl HostRuntime {
             allow_default_host_fallback: true,
             standard_composition: None,
             bound_registry: None,
+            bound_import_prefix: None,
             named_struct_schemas: Arc::new(HashMap::new()),
             submitted_host_ops: HashSet::new(),
             bridge_operations: HashMap::new(),

@@ -2815,3 +2815,313 @@ fn fragment_append_keeps_distinct_slots_for_same_name_different_schema() {
     let ops = decoded_operands(merged, appended.entry.code.clone());
     assert_eq!(ops[0].1[0], 1, "the call targets the appended slot");
 }
+
+#[test]
+fn fragment_append_rejects_ambiguous_schema_less_adoption() {
+    // Two catalog overloads of one name with the same arity and return type.
+    // A schema-less fragment import is compatible with both, so the merge must
+    // fail closed instead of relocating its Call onto the first slot.
+    let mut builder = crate::HostApiBuilder::new();
+    for param in [crate::HostTypeSchema::Int, crate::HostTypeSchema::String] {
+        builder.function(crate::HostFunctionSchema::with_return(
+            "frag::over",
+            vec![crate::HostParamSchema::value("x", param)],
+            crate::HostTypeSchema::Int,
+        ));
+    }
+    let catalog = std::sync::Arc::new(builder.build().expect("overload catalog"));
+    let overloads = crate::catalog_import_schemas(&catalog, "frag::over");
+    assert_eq!(overloads.len(), 2, "two distinct signatures");
+    let int_identity = overloads
+        .iter()
+        .find(|schema| schema.params[0].schema == crate::HostTypeSchema::Int)
+        .cloned()
+        .expect("int overload");
+    let string_identity = overloads
+        .iter()
+        .find(|schema| schema.params[0].schema == crate::HostTypeSchema::String)
+        .cloned()
+        .expect("string overload");
+    let arity = u8::try_from(int_identity.params.len()).expect("arity");
+    let import = || HostImport {
+        name: "frag::over".to_owned(),
+        arity,
+        return_type: ValueType::Int,
+    };
+    let parent = |schemas: Vec<Option<crate::HostImportSchema>>| {
+        let imports = vec![import(); schemas.len()];
+        Program::with_imports_and_debug(Vec::new(), vec![OpCode::Ret as u8], imports, None)
+            .with_optional_host_import_schemas(schemas)
+    };
+    let fragment = || {
+        let mut code = BytecodeBuilder::new();
+        code.ldc(0);
+        code.call(0, arity);
+        code.ret();
+        Program::with_imports_and_debug(vec![Value::Int(1)], code.finish(), vec![import()], None)
+    };
+
+    let error = parent(vec![Some(int_identity.clone()), Some(string_identity)])
+        .append_fragment(fragment(), 0, Some("ambiguous"), &FragmentBudget::default())
+        .expect_err("a schema-less import against two typed candidates must fail closed");
+    assert_eq!(
+        error,
+        AppendError::AmbiguousHostImport {
+            name: "frag::over".into(),
+            candidates: 2,
+        }
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("matches 2 merged import identities"),
+        "the ambiguity error names the candidate count: {error}"
+    );
+
+    // A unique typed candidate stays adoptable: no full schema is required
+    // when the missing side is unambiguous.
+    let appended = parent(vec![Some(int_identity)])
+        .append_fragment(fragment(), 0, Some("unique"), &FragmentBudget::default())
+        .expect("a unique typed candidate is adopted");
+    let merged = &appended.program;
+    assert_eq!(merged.imports.len(), 1, "the unique candidate is adopted");
+    assert!(merged.host_import_schemas()[0].is_some());
+    let ops = decoded_operands(merged, appended.entry.code.clone());
+    assert_eq!(ops[1].1[0], 0, "the Call targets the adopted slot");
+}
+
+#[test]
+fn fragment_append_upgrades_legacy_import_and_grows_table_in_one_bind() {
+    // A registry that bound the parent by name (no catalog schema for that
+    // identity) sees one append that both upgrades the legacy slot with a full
+    // schema and appends a new import. Extension binding must plan only the
+    // suffix: re-planning the upgraded prefix would resolve it through
+    // `catalog_by_schema` and report the already-bound import unbound.
+    let catalog = catalog();
+    let alpha_schema = crate::catalog_import_schemas(&catalog, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha")],
+            None,
+        )
+    };
+    let mut registry = HostFunctionRegistry::new();
+    registry.register("frag::alpha", 0, || {
+        Box::new(ConstantIntHost(Value::Int(10)))
+    });
+    registry.register("frag::gamma", 0, || {
+        Box::new(ConstantIntHost(Value::Int(20)))
+    });
+    registry.register("frag::delta", 0, || {
+        Box::new(ConstantIntHost(Value::Int(30)))
+    });
+    let mut vm = Vm::new(parent);
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+    assert_eq!(vm.host.host_functions.len(), 1);
+    assert!(vm.host.host_function_schemas[0].is_none());
+
+    // Fragment: alpha carries its full identity (upgrading the legacy slot),
+    // gamma is new (the table grows).
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.call(1, 0);
+    code.add();
+    code.ret();
+    let fragment = Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![int_import("frag::alpha"), int_import("frag::gamma")],
+        None,
+    )
+    .with_optional_host_import_schemas(vec![Some(alpha_schema.clone()), None]);
+    let budget = vm.fragment_budget();
+    let appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("upgrade-and-grow"), &budget)
+        .expect("append");
+    assert_eq!(appended.program.imports.len(), 2, "gamma is appended");
+    assert_eq!(
+        appended.program.host_import_schemas(),
+        &[Some(alpha_schema), None],
+        "alpha's legacy slot is upgraded in place"
+    );
+    let entry = vm.install_appended_program(appended).expect("install");
+    let value = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect("the retained registry binds only the appended suffix");
+    assert_eq!(value, Value::Int(30), "alpha stays bound (10) + gamma (20)");
+    assert_eq!(
+        vm.host.host_functions.len(),
+        2,
+        "only the appended import registered a new slot"
+    );
+    assert!(
+        vm.host.host_function_schemas[0].is_none(),
+        "the upgraded program-side schema never re-plans the bound legacy slot"
+    );
+
+    // A later append composes with the advanced prefix.
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.ret();
+    let fragment = Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![int_import("frag::delta")],
+        None,
+    );
+    let budget = vm.fragment_budget();
+    let appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("later"), &budget)
+        .expect("later append");
+    let entry = vm
+        .install_appended_program(appended)
+        .expect("install later");
+    let value = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect("the second extension plans only its own suffix");
+    assert_eq!(value, Value::Int(30));
+    assert_eq!(vm.host.host_functions.len(), 3);
+}
+
+#[test]
+fn fragment_append_extension_keeps_embedder_slots_after_the_bound_prefix() {
+    // The installed host table grew past the bound prefix because a host
+    // handler/embedder registered another function directly. Extension must
+    // keep that slot, register the new import strictly after it, and never
+    // rebind the live import onto the embedder slot.
+    let registry = {
+        let mut registry = HostFunctionRegistry::new();
+        for (value, name) in ["frag::alpha", "frag::beta", "frag::gamma"]
+            .iter()
+            .enumerate()
+        {
+            registry.register(*name, 0, move || {
+                Box::new(ConstantIntHost(Value::Int(value as i64)))
+            });
+        }
+        registry
+    };
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha"), int_import("frag::beta")],
+            None,
+        )
+    };
+    let mut vm = Vm::new(parent);
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+    assert_eq!(vm.host.host_functions.len(), 2);
+    // A direct registration after the positional bind appends slot 2.
+    vm.register_function(Box::new(ConstantIntHost(Value::Int(9))));
+    assert_eq!(vm.host.host_functions.len(), 3);
+
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.ret();
+    let fragment = Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![int_import("frag::gamma")],
+        None,
+    );
+    let budget = vm.fragment_budget();
+    let appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("after-embedder-slot"), &budget)
+        .expect("append");
+    let entry = vm.install_appended_program(appended).expect("install");
+    let value = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect("the extension appends after the embedder slot");
+    assert_eq!(
+        value,
+        Value::Int(2),
+        "gamma resolves to its registry entry, not the embedder slot (9)"
+    );
+    assert_eq!(
+        vm.host.host_functions.len(),
+        4,
+        "the new import registered strictly after the embedder slot"
+    );
+    assert_eq!(
+        vm.host.resolved_calls,
+        vec![0, 1, 3],
+        "the bound prefix keeps its slots and the suffix resolves past the embedder slot"
+    );
+}
+
+#[test]
+fn fragment_append_extension_refuses_a_changed_program_prefix() {
+    // The merged program's already-bound prefix no longer names the imports
+    // this registry bound. Extension must not relabel live slots; it refuses.
+    let registry = {
+        let mut registry = HostFunctionRegistry::new();
+        for (value, name) in ["frag::alpha", "frag::beta", "frag::gamma"]
+            .iter()
+            .enumerate()
+        {
+            registry.register(*name, 0, move || {
+                Box::new(ConstantIntHost(Value::Int(value as i64)))
+            });
+        }
+        registry
+    };
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha"), int_import("frag::beta")],
+            None,
+        )
+    };
+    let mut vm = Vm::new(parent);
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.ret();
+    let fragment = Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![int_import("frag::gamma")],
+        None,
+    );
+    let budget = vm.fragment_budget();
+    let mut appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("changed-prefix"), &budget)
+        .expect("append");
+    assert_eq!(appended.program.imports.len(), 3);
+    // Simulate a merge that re-derived the bound prefix instead of appending:
+    // slot 1 no longer names the import that registry bound there.
+    appended.program.imports[1] = int_import("frag::gamma");
+    let entry = vm.install_appended_program(appended).expect("install");
+    let error = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect_err("a changed program prefix must not be rebound");
+    assert!(
+        error
+            .to_string()
+            .contains("no longer matches the bound host import prefix"),
+        "the extension reports the changed prefix: {error}"
+    );
+    assert_eq!(vm.host.host_functions.len(), 2);
+}

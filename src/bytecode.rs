@@ -706,6 +706,12 @@ pub enum AppendError {
     /// A `Call` operand or host-callable target names a fragment import index
     /// the fragment's own import table does not declare.
     InvalidHostImport(usize),
+    /// A fragment import matches more than one already-merged import identity
+    /// under schema-aware adoption rules. A missing side is only adoptable when
+    /// the candidate set is unambiguous; the merge never picks the first match
+    /// because that would relocate the fragment's call onto an arbitrary
+    /// overload.
+    AmbiguousHostImport { name: Box<str>, candidates: usize },
     /// Two fragments (or a fragment and the parent) declare one struct name
     /// with different shapes. Merging is fail-closed, never "last wins". The
     /// name is the declared type when provenance exists, otherwise the
@@ -745,6 +751,10 @@ impl std::fmt::Display for AppendError {
             AppendError::InvalidHostImport(index) => {
                 write!(f, "fragment call targets unknown host import {index}")
             }
+            AppendError::AmbiguousHostImport { name, candidates } => write!(
+                f,
+                "fragment host import '{name}' matches {candidates} merged import identities; a full catalog schema is required to adopt an overloaded import"
+            ),
             AppendError::NamedStructConflict(name) => {
                 write!(f, "conflicting named struct declaration '{name}'")
             }
@@ -1719,13 +1729,19 @@ struct FragmentImportPlan {
     schemas: Vec<Option<HostImportSchema>>,
 }
 
-/// True when a fragment import can reuse an existing merged slot.
+/// True when a fragment import is compatible with an existing merged slot
+/// under schema-aware adoption rules.
 ///
 /// The reuse key is full import identity, not the name alone: a same-named
 /// import with a different arity, return type or catalog schema is a distinct
-/// binding (overload) and must keep its own slot. A parent slot without a
-/// schema is the legacy name/arity-only identity, so a fragment schema for the
-/// same name/arity/return type is stitched onto it rather than duplicated.
+/// binding (overload) and is never compatible. A missing side is compatible
+/// with a typed one — a legacy fragment import may reuse a typed parent slot,
+/// and a fragment schema may upgrade a legacy parent slot.
+///
+/// Compatibility alone is not adoption: the caller counts compatible
+/// candidates and adopts only when there is exactly one. A missing side
+/// against several typed candidates is ambiguous and must fail closed instead
+/// of picking the first slot.
 fn adoptable_import(
     existing: &HostImport,
     existing_schema: Option<&HostImportSchema>,
@@ -1743,10 +1759,14 @@ fn adoptable_import(
 
 /// Plans the merged import table for one append.
 ///
-/// Every fragment import whose identity matches an already-merged import
-/// adopts that slot, so the merged table does not grow by duplicates. Only
-/// genuinely new identities are appended after the parent prefix, and their
-/// slots stay below the builtin call-index range.
+/// Every fragment import whose identity matches exactly one already-merged
+/// import adopts that slot, so the merged table does not grow by duplicates.
+/// Only genuinely new identities are appended after the parent prefix, and
+/// their slots stay below the builtin call-index range. A fragment import that
+/// is compatible with more than one merged slot (for example a schema-less
+/// fragment import against two typed overloads of the same name and arity)
+/// fails closed with [`AppendError::AmbiguousHostImport`]: the merge never
+/// guesses which overload the fragment's call means.
 fn plan_fragment_imports(
     parent: &Program,
     fragment: &Program,
@@ -1774,22 +1794,44 @@ fn plan_fragment_imports(
             .push(slot as u16);
     }
 
+    // Collect every compatible candidate so adoption is decided by the whole
+    // candidate set, never by first match.
     let mut imports = parent.imports.clone();
     let mut schemas = parent_schemas;
     let mut slots = Vec::with_capacity(fragment.imports.len());
     for (index, import) in fragment.imports.iter().enumerate() {
         let fragment_schema = fragment_schemas.get(index).cloned().flatten();
         let key = (import.name.clone(), import.arity, import.return_type);
-        let adopted = identity_slots.get(&key).and_then(|candidates| {
-            candidates.iter().copied().find(|slot| {
-                adoptable_import(
-                    &imports[*slot as usize],
-                    schemas[*slot as usize].as_ref(),
-                    import,
-                    fragment_schema.as_ref(),
-                )
+        let compatible: Vec<u16> = identity_slots
+            .get(&key)
+            .map(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|slot| {
+                        adoptable_import(
+                            &imports[*slot as usize],
+                            schemas[*slot as usize].as_ref(),
+                            import,
+                            fragment_schema.as_ref(),
+                        )
+                    })
+                    .collect()
             })
-        });
+            .unwrap_or_default();
+        let adopted = match compatible.as_slice() {
+            [] => None,
+            [slot] => Some(*slot),
+            // A missing schema side is compatible with every typed candidate,
+            // so adopting the first would silently relocate this fragment's
+            // call onto an arbitrary overload. Fail closed instead.
+            candidates => {
+                return Err(AppendError::AmbiguousHostImport {
+                    name: import.name.clone().into_boxed_str(),
+                    candidates: candidates.len(),
+                });
+            }
+        };
         let slot = match adopted {
             Some(slot) => {
                 // A legacy parent identity is upgraded by the fragment's full
