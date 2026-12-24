@@ -608,6 +608,7 @@ fn parse_with_parser(
         host_api_metadata: parser.host_api_metadata(),
         semantic_index: None,
         parsed_semantic_index: Some(parser.take_parsed_semantic_index()),
+        guest_type_declared_names: HashMap::new(),
         catalog_visibility: Some(parser.take_catalog_visibility()),
         lexer_tokens: parser.take_lexer_tokens(),
     })
@@ -665,6 +666,7 @@ fn parse_repl_with_parser(
             semantic_index: None,
             parsed_semantic_index: Some(parser.take_parsed_semantic_index()),
             catalog_visibility: Some(parser.take_catalog_visibility()),
+            guest_type_declared_names: HashMap::new(),
             lexer_tokens: parser.take_lexer_tokens(),
         },
         bindings,

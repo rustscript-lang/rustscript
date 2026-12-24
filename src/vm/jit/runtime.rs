@@ -361,7 +361,9 @@ impl Vm {
             native::clear_bridge_error();
             let region_edges_before = self.engine.jit_native_region_edge_count;
             let direct_links_before = self.engine.jit_native_direct_link_count;
+            self.engine.native_entry_depth = self.engine.native_entry_depth.saturating_add(1);
             let status = unsafe { entry(self as *mut Vm) };
+            self.engine.native_entry_depth = self.engine.native_entry_depth.saturating_sub(1);
             self.engine.native_trace_exec_count =
                 self.engine.native_trace_exec_count.saturating_add(1);
             if !is_region
@@ -946,7 +948,9 @@ impl Vm {
         loop {
             let region_edges_before = self.engine.jit_native_region_edge_count;
             let direct_links_before = self.engine.jit_native_direct_link_count;
+            self.engine.native_entry_depth = self.engine.native_entry_depth.saturating_add(1);
             let status = unsafe { entry(self as *mut Vm) };
+            self.engine.native_entry_depth = self.engine.native_entry_depth.saturating_sub(1);
             self.engine.native_trace_exec_count =
                 self.engine.native_trace_exec_count.saturating_add(1);
             if !is_region

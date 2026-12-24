@@ -2030,6 +2030,28 @@ impl HostImportSchema {
     pub fn arity(&self) -> usize {
         self.params.len()
     }
+
+    /// Structural identity of one import, ignoring the catalog-wide
+    /// [`HostApiFingerprint`].
+    ///
+    /// Two compiled import schemas denote the same host binding when their
+    /// name, arity, parameter value types / passing modes and return type
+    /// agree. The fingerprint identifies the *whole* catalog, so a fragment
+    /// compiled against an eval-extended catalog carries a different
+    /// fingerprint for an otherwise unchanged import; adoption must compare
+    /// only this import's own structure. Parameter names are cosmetic — they
+    /// never disambiguate dispatch — and so are excluded, mirroring
+    /// `same_dispatch_shape`'s argument rules plus the return type.
+    pub fn structurally_eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.params.len() == other.params.len()
+            && self
+                .params
+                .iter()
+                .zip(other.params.iter())
+                .all(|(left, right)| left.schema == right.schema && left.passing == right.passing)
+            && self.return_type == other.return_type
+    }
 }
 
 impl HostParamSchema {
@@ -4664,6 +4686,48 @@ impl<'vm> OwnedHostCall<'vm> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structurally_eq_ignores_only_the_catalog_fingerprint() {
+        let int_param = |name: &str| HostImportParam {
+            name: name.to_owned(),
+            schema: HostTypeSchema::Int,
+            passing: HostParamPassing::Value,
+        };
+        let schema =
+            |params: Vec<HostImportParam>, return_type: HostTypeSchema, fingerprint: u64| {
+                HostImportSchema {
+                    name: "frag::f".to_owned(),
+                    params,
+                    return_type,
+                    fingerprint: HostApiFingerprint::from_wire(fingerprint),
+                }
+            };
+        let base = schema(vec![int_param("x")], HostTypeSchema::Int, 1);
+        let recompiled = schema(vec![int_param("x")], HostTypeSchema::Int, 2);
+        assert!(base.structurally_eq(&recompiled));
+        assert_ne!(base, recompiled, "full equality still sees the fingerprint");
+
+        // Parameter names are cosmetic and never disambiguate dispatch.
+        assert!(base.structurally_eq(&schema(vec![int_param("y")], HostTypeSchema::Int, 1)));
+
+        // A different parameter value type, passing mode, arity or return type
+        // is a real identity difference.
+        let string_param = HostImportParam {
+            name: "x".to_owned(),
+            schema: HostTypeSchema::String,
+            passing: HostParamPassing::Value,
+        };
+        assert!(!base.structurally_eq(&schema(vec![string_param], HostTypeSchema::Int, 1)));
+        let borrow_param = HostImportParam {
+            name: "x".to_owned(),
+            schema: HostTypeSchema::Int,
+            passing: HostParamPassing::Borrow,
+        };
+        assert!(!base.structurally_eq(&schema(vec![borrow_param], HostTypeSchema::Int, 1)));
+        assert!(!base.structurally_eq(&schema(vec![int_param("x")], HostTypeSchema::String, 1)));
+        assert!(!base.structurally_eq(&schema(Vec::new(), HostTypeSchema::Int, 1)));
+    }
 
     fn io_file_key() -> ResourceTypeKey {
         ResourceTypeKey::new("io.file").expect("valid key")

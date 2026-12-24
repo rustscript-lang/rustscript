@@ -104,19 +104,50 @@ pub(super) fn remap_guest_type_schemas(parsed: &mut FrontendIr, names: &HashMap<
             });
         }
     }
+    // Deterministic order: provenance and alias deduplication must not depend
+    // on hash-map iteration order.
+    let mut ordered = std::mem::take(&mut parsed.struct_schemas)
+        .into_iter()
+        .collect::<Vec<_>>();
+    ordered.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
     let mut schemas = HashMap::new();
-    for (name, mut declaration) in std::mem::take(&mut parsed.struct_schemas) {
+    let mut declared_names = std::mem::take(&mut parsed.guest_type_declared_names);
+    for (name, mut declaration) in ordered {
+        // The `struct_schemas` key is this unit's declaration spelling; an
+        // imported alias can also be a key in `names`, but never a schema key.
+        let declared = if names.contains_key(&name) {
+            name.clone()
+        } else {
+            declaration.name.clone()
+        };
         if declaration.is_guest()
-            && let Some(internal) = names.get(&name).or_else(|| names.get(&declaration.name))
+            && let Some(internal) = names
+                .get(&name)
+                .or_else(|| names.get(&declaration.name))
+                .cloned()
         {
             declaration.name = internal.clone();
             remap_type_schema_names(&mut declaration.body_schema, names);
-            schemas.entry(internal.clone()).or_insert(declaration);
+            // Provenance comes from the declaration table itself, so it
+            // exists even for lowered/synthetic guest decls with no parser
+            // semantic index and no declaration span. First declared spelling
+            // wins per canonical name (aliases never overwrite it).
+            declared_names
+                .entry(internal.clone())
+                .or_insert_with(|| declared.clone());
+            schemas.entry(internal).or_insert(declaration);
             continue;
+        }
+        if declaration.is_guest() {
+            // Unremapped guest decl: its key already is its declared spelling.
+            declared_names
+                .entry(name.clone())
+                .or_insert_with(|| declared.clone());
         }
         schemas.insert(name, declaration);
     }
     parsed.struct_schemas = schemas;
+    parsed.guest_type_declared_names = declared_names;
 
     let catalog_import_indices = parsed
         .host_api_metadata
@@ -152,7 +183,7 @@ pub(super) fn remap_guest_type_schemas(parsed: &mut FrontendIr, names: &HashMap<
     }
 }
 
-pub(super) fn remap_type_schema_names(schema: &mut TypeSchema, names: &HashMap<String, String>) {
+pub(crate) fn remap_type_schema_names(schema: &mut TypeSchema, names: &HashMap<String, String>) {
     match schema {
         TypeSchema::Optional(inner)
         | TypeSchema::Option(inner)
@@ -457,6 +488,7 @@ fn merge_units_for_view(
     let mut merged_stmt_sources = Vec::new();
     let mut merged_local_bindings = Vec::new();
     let mut merged_struct_schemas = HashMap::<String, StructDecl>::new();
+    let mut merged_guest_type_declared_names = HashMap::<String, String>::new();
     let mut merged_unknown_type_spans = Vec::new();
     let mut merged_functions = Vec::new();
     let mut merged_function_impls = HashMap::<u16, FunctionImpl>::new();
@@ -527,6 +559,7 @@ fn merge_units_for_view(
                 }
                 merged_struct_schemas.insert(name, schema);
             }
+            merged_guest_type_declared_names.extend(unit.parsed.guest_type_declared_names);
             merged_unknown_type_spans.extend(unit.parsed.unknown_type_spans);
             merged_lexer_tokens.extend(unit.parsed.lexer_tokens);
             if let Some(index) = unit.parsed.parsed_semantic_index {
@@ -678,6 +711,7 @@ fn merge_units_for_view(
             }
             merged_struct_schemas.insert(name, schema);
         }
+        merged_guest_type_declared_names.extend(unit.parsed.guest_type_declared_names);
         merged_unknown_type_spans.extend(unit.parsed.unknown_type_spans);
 
         for (unit_index, mut function_impl) in unit.parsed.function_impls {
@@ -767,6 +801,7 @@ fn merge_units_for_view(
         host_api_metadata: merged_host_api_metadata,
         semantic_index: None,
         parsed_semantic_index: merged_parsed_index,
+        guest_type_declared_names: merged_guest_type_declared_names,
         catalog_visibility: merged_catalog_visibility,
         // Lexer token streams concatenate in unit order; token spans carry
         // their owning source ids and need no rebasing.
@@ -2399,6 +2434,7 @@ mod linker_metadata_remap_tests {
                 semantic_index: None,
                 parsed_semantic_index: None,
                 catalog_visibility: None,
+                guest_type_declared_names: HashMap::new(),
                 lexer_tokens: Vec::new(),
             },
             source_name: source_name.to_string(),
@@ -2865,6 +2901,7 @@ mod linker_provenance_merge_tests {
                 parsed_semantic_index: Some(parsed),
                 catalog_visibility: Some(visibility),
                 lexer_tokens: Vec::new(),
+                guest_type_declared_names: HashMap::new(),
             },
             source_name: source_name.to_string(),
             scope_identity: None,
@@ -3796,6 +3833,7 @@ mod linker_provenance_merge_tests {
                 semantic_index: None,
                 parsed_semantic_index: None,
                 catalog_visibility: None,
+                guest_type_declared_names: HashMap::new(),
                 lexer_tokens: Vec::new(),
             },
             source_name: "a.rss".to_string(),
@@ -3876,6 +3914,7 @@ mod linker_provenance_merge_tests {
             host_api_metadata: None,
             semantic_index: None,
             parsed_semantic_index: None,
+            guest_type_declared_names: HashMap::new(),
             catalog_visibility: None,
             lexer_tokens: Vec::new(),
         };
@@ -3911,6 +3950,75 @@ mod linker_provenance_merge_tests {
                 )),
                 err: Box::new(TypeSchema::String),
             }
+        );
+    }
+
+    #[test]
+    fn remap_records_declared_names_without_a_semantic_index() {
+        use super::super::ir::StructDeclOrigin;
+
+        // Lowered/synthetic IR shape: no parser semantic index, guest decls
+        // injected straight into `struct_schemas`, canonical names applied by
+        // the module graph. Provenance must exist anyway (no spans required).
+        let mut parsed = FrontendIr {
+            stmts: Vec::new(),
+            locals: 0,
+            local_bindings: Vec::new(),
+            struct_schemas: HashMap::from([
+                (
+                    "KernelResult".to_string(),
+                    StructDecl {
+                        name: "KernelResult".to_string(),
+                        type_params: Vec::new(),
+                        body_schema: TypeSchema::Object(HashMap::from([(
+                            "status".to_string(),
+                            TypeSchema::Int,
+                        )])),
+                        origin: StructDeclOrigin::Guest,
+                    },
+                ),
+                (
+                    "Row".to_string(),
+                    StructDecl {
+                        name: "Row".to_string(),
+                        type_params: Vec::new(),
+                        body_schema: TypeSchema::Named("KernelResult".to_string(), Vec::new()),
+                        origin: StructDeclOrigin::Guest,
+                    },
+                ),
+            ]),
+            unknown_type_spans: Vec::new(),
+            functions: Vec::new(),
+            function_impls: HashMap::new(),
+            stmt_sources: Vec::new(),
+            function_sources: HashMap::new(),
+            use_declarations: Vec::new(),
+            implicit_extern_names: Vec::new(),
+            host_api_metadata: None,
+            semantic_index: None,
+            parsed_semantic_index: None,
+            catalog_visibility: None,
+            lexer_tokens: Vec::new(),
+            guest_type_declared_names: HashMap::new(),
+        };
+        let names = HashMap::from([
+            ("KernelResult".to_string(), "__guest_type_m0_s0".to_string()),
+            ("Row".to_string(), "__guest_type_m0_s1".to_string()),
+        ]);
+        remap_guest_type_schemas(&mut parsed, &names);
+
+        assert!(parsed.parsed_semantic_index.is_none());
+        assert_eq!(
+            parsed.guest_type_declared_names.get("__guest_type_m0_s0"),
+            Some(&"KernelResult".to_string())
+        );
+        assert_eq!(
+            parsed.guest_type_declared_names.get("__guest_type_m0_s1"),
+            Some(&"Row".to_string())
+        );
+        assert_eq!(
+            parsed.struct_schemas["__guest_type_m0_s1"].body_schema,
+            TypeSchema::Named("__guest_type_m0_s0".to_string(), Vec::new())
         );
     }
 }

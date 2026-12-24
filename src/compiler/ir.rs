@@ -1411,6 +1411,17 @@ pub struct FrontendIr {
     /// [`LexerToken`]s survive unit merge unchanged; the vector is the
     /// concatenation of every unit's tokens in merge order.
     pub lexer_tokens: Vec<LexerToken>,
+    /// Declaration-side source spelling for every guest named type this IR
+    /// carries, keyed by the program's internal (compile-local) type name.
+    ///
+    /// Recorded by the linker's guest-type remap for every guest
+    /// `struct_schemas` entry, including declarations lowered without a parser
+    /// semantic index (synthetic realm kernels and similar) and therefore
+    /// without a parser declaration span. `Program` retains the mapping so
+    /// `append_fragment` can key the merge on the declared type instead of a
+    /// compile-local rank. Empty means "no provenance": the append falls back
+    /// to key-only identity (VMBC-decoded, hand-built, or plugin programs).
+    pub guest_type_declared_names: HashMap<String, String>,
 }
 
 /// A scope identifier used in [`ParsedLexicalScope`] records.
@@ -2247,6 +2258,7 @@ impl LocalIrBuilder {
             host_api_metadata: None,
             semantic_index: None,
             parsed_semantic_index: None,
+            guest_type_declared_names: HashMap::new(),
             catalog_visibility: None,
             lexer_tokens: Vec::new(),
         }

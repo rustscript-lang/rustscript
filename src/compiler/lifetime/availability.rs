@@ -3517,6 +3517,7 @@ mod tests {
             host_api_metadata: None,
             semantic_index: None,
             parsed_semantic_index: None,
+            guest_type_declared_names: HashMap::new(),
             catalog_visibility: None,
             lexer_tokens: Vec::new(),
         };
@@ -3598,6 +3599,7 @@ mod tests {
             semantic_index: None,
             parsed_semantic_index: None,
             catalog_visibility: None,
+            guest_type_declared_names: HashMap::new(),
             lexer_tokens: Vec::new(),
         };
 

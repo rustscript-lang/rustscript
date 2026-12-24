@@ -64,6 +64,14 @@ pub(crate) struct Engine {
     pub(crate) native_helper_fn: usize,
     #[allow(dead_code)]
     pub(crate) native_interrupt_helper_fn: usize,
+    /// Number of native dispatch entries currently executing. It is
+    /// incremented around every real JIT/AOT `entry` call and is load-bearing
+    /// for the fragment seam: a program rebind while native code is live would
+    /// invalidate code and constants pointers, so install must be refused.
+    ///
+    /// Appended last so `crate::vm::native::layout` offsets for the fields
+    /// above do not move.
+    pub(crate) native_entry_depth: u32,
 }
 
 impl Engine {
@@ -101,6 +109,7 @@ impl Engine {
             program_constants_len: program.constants.len(),
             native_helper_fn: native::helper_entry_address(),
             native_interrupt_helper_fn: native::interrupt_helper_entry_address(),
+            native_entry_depth: 0,
         }
     }
 
@@ -126,6 +135,36 @@ impl Engine {
         self.jit.reset_runtime_backoff();
         self.jit.clear_call_site_profiles();
         let _ = program;
+    }
+
+    /// Rebinds the engine to a new immutable program after an append.
+    ///
+    /// The merged program has a different code length, different constant
+    /// addresses and a different execution identity, so every program-derived
+    /// cache and every compiled native artifact is invalidated atomically.
+    /// Host bindings, resources and interpreter instance state are untouched.
+    pub(crate) fn rebind_program(&mut self, program: &Program) {
+        self.decoded_instruction_data = program.shared_decoded_instruction_data();
+        self.operand_type_hints = program.shared_operand_type_hints();
+        self.program_constants_ptr = program.constants.as_ptr() as usize;
+        self.program_constants_len = program.constants.len();
+        // A different code/constant/prototype table is a different execution
+        // identity. Recompute the key lazily from the merged artifact.
+        self.program_cache_key = 0;
+        self.program_cache_key_ready = false;
+        // Native artifacts embed instruction offsets and constant addresses
+        // from the old program, so they cannot survive the swap.
+        self.native_traces.clear();
+        self.aot_program = None;
+        self.aot_exec_count = 0;
+        self.aot_interpreter_boundary_hit = true;
+        self.jit_native_active_direct_trace_id = usize::MAX;
+        self.jit_native_link_dispatch_depth = 0;
+        self.native_entry_depth = 0;
+        // Trace bookkeeping (compiled_by_ip / loop_headers / blocked entries)
+        // is sized to the old code length and cannot be extended safely.
+        let config = *self.jit.config();
+        self.jit = jit::TraceJitEngine::new(config);
     }
 
     /// Invalidates code-generation caches that may reference run-scoped
