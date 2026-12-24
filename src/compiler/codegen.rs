@@ -23,6 +23,11 @@ pub struct Compiler {
     function_impls: HashMap<u16, FunctionImpl>,
     function_decls: HashMap<u16, FunctionDecl>,
     struct_schemas: HashMap<String, StructDecl>,
+    /// Declared (source) spelling for every guest type in `struct_schemas`,
+    /// keyed by the canonical internal name. Delivered by the pipeline from
+    /// the linker's guest-type remap and transported onto `Program` so the
+    /// append seam can key the merge on the declared type.
+    guest_type_declared_names: HashMap<String, String>,
     host_import_return_types: HashMap<u16, typing::BoundType>,
     host_import_signatures: HashMap<u16, typing::HostCallableSignature>,
     call_index_remap: HashMap<u16, u16>,
@@ -105,6 +110,7 @@ impl Compiler {
             function_impls: HashMap::new(),
             function_decls: HashMap::new(),
             struct_schemas: HashMap::new(),
+            guest_type_declared_names: HashMap::new(),
             host_import_return_types: HashMap::new(),
             host_import_signatures: HashMap::new(),
             call_index_remap: HashMap::new(),
@@ -186,6 +192,15 @@ impl Compiler {
 
     pub fn set_struct_schemas(&mut self, struct_schemas: HashMap<String, StructDecl>) {
         self.struct_schemas = struct_schemas;
+    }
+
+    /// Declared (source) spelling for every guest type in `struct_schemas`,
+    /// keyed by canonical internal name. Absent entries mean no provenance.
+    pub(crate) fn set_guest_type_declared_names(
+        &mut self,
+        guest_type_declared_names: HashMap<String, String>,
+    ) {
+        self.guest_type_declared_names = guest_type_declared_names;
     }
 
     pub(crate) fn set_host_import_return_types(
@@ -336,13 +351,19 @@ impl Compiler {
         program.imports = self.host_imports;
         program.ret_cleanups = std::mem::take(&mut self.ret_cleanups);
         program = program.with_optional_host_import_schemas(self.host_import_schemas);
-        let guest_struct_decls = self
+        let guest_struct_decls: HashMap<String, StructDecl> = self
             .struct_schemas
             .iter()
             .filter(|(_, decl)| decl.is_guest())
             .map(|(name, decl)| (name.clone(), decl.clone()))
             .collect();
-        program = program.with_named_struct_decls(guest_struct_decls);
+        let mut guest_type_declared_names = std::mem::take(&mut self.guest_type_declared_names);
+        // The provenance map must cover exactly the transported guest decl
+        // table; entries for host/catalog types never reach the append seam.
+        guest_type_declared_names.retain(|internal, _| guest_struct_decls.contains_key(internal));
+        program = program
+            .with_named_struct_decls(guest_struct_decls)
+            .with_guest_type_declared_names(guest_type_declared_names);
         Ok(program)
     }
 

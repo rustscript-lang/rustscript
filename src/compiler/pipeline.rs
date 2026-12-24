@@ -1236,6 +1236,7 @@ fn compile_owned_ir_with_capture_output(
         locals,
         local_bindings,
         struct_schemas,
+        guest_type_declared_names,
         functions,
         function_impls,
         ..
@@ -1306,6 +1307,7 @@ fn compile_owned_ir_with_capture_output(
     compiler.set_function_impls(function_impls);
     compiler.set_callable_use_facts(callable_use_facts);
     compiler.set_struct_schemas(struct_schemas);
+    compiler.set_guest_type_declared_names(guest_type_declared_names);
     compiler.set_host_import_return_types(host_import_return_types);
     compiler.set_host_import_signatures(host_import_signatures);
     compiler.set_call_index_remap(call_index_remap);

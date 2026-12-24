@@ -704,8 +704,14 @@ pub enum AppendError {
     /// space.
     InvalidCallablePrototype(u32),
     /// Two fragments (or a fragment and the parent) declare one struct name
-    /// with different shapes. Merging is fail-closed, never "last wins".
+    /// with different shapes. Merging is fail-closed, never "last wins". The
+    /// name is the declared type when provenance exists, otherwise the
+    /// internal key.
     NamedStructConflict(Box<str>),
+    /// A program's declared-name provenance disagrees with its guest decl
+    /// table (an entry with no matching declaration). This is a compiler bug,
+    /// never a silent fallback.
+    NamedStructProvenance(Box<str>),
     /// An entry or appended prototype frame exceeds per-frame local limits.
     FrameLocalLimit { requested: usize, limit: usize },
     /// A caller-configured append budget was exceeded.
@@ -735,6 +741,12 @@ impl std::fmt::Display for AppendError {
             }
             AppendError::NamedStructConflict(name) => {
                 write!(f, "conflicting named struct declaration '{name}'")
+            }
+            AppendError::NamedStructProvenance(name) => {
+                write!(
+                    f,
+                    "guest type provenance names '{name}', which has no declaration"
+                )
             }
             AppendError::FrameLocalLimit { requested, limit } => {
                 write!(f, "frame local count {requested} exceeds limit {limit}")
@@ -783,6 +795,19 @@ pub struct Program {
     /// at runtime. Host catalog bodies stay on the bound registry table and
     /// win on name lookup; missing names still fail closed.
     pub(crate) named_struct_decls: HashMap<String, StructDecl>,
+    /// Declaration-side source spelling for every key in
+    /// [`Self::named_struct_decls`], keyed by that internal name.
+    ///
+    /// Retained from the compiler's guest-type remap so that
+    /// [`Self::append_fragment`] can key the merge on the declared type rather
+    /// than on a compile-local rank id. Populated whether or not the declaring
+    /// compile had a parser semantic index (synthetic/lowered realm kernels
+    /// included) and whether or not the declaration has a parser span. Empty
+    /// for VMBC-decoded, hand-built, and plugin programs, which keeps their
+    /// merge behavior on the legacy key-only rule. Crate-visible for the same
+    /// reason as `host_import_schemas`; behavior is exposed through
+    /// [`Self::guest_type_declared_names`].
+    pub(crate) guest_type_declared_names: HashMap<String, String>,
     pub debug: Option<crate::debug_info::DebugInfo>,
     pub type_map: Option<TypeMap>,
     pub script_functions: Vec<ScriptFunction>,
@@ -812,6 +837,7 @@ impl Program {
             imports: Vec::new(),
             host_import_schemas: Vec::new(),
             named_struct_decls: HashMap::new(),
+            guest_type_declared_names: HashMap::new(),
             debug: None,
             type_map: None,
             script_functions: Vec::new(),
@@ -839,6 +865,7 @@ impl Program {
             imports: Vec::new(),
             host_import_schemas: Vec::new(),
             named_struct_decls: HashMap::new(),
+            guest_type_declared_names: HashMap::new(),
             debug,
             type_map: None,
             script_functions: Vec::new(),
@@ -867,6 +894,7 @@ impl Program {
             imports,
             host_import_schemas: Vec::new(),
             named_struct_decls: HashMap::new(),
+            guest_type_declared_names: HashMap::new(),
             debug,
             type_map: None,
             script_functions: Vec::new(),
@@ -951,6 +979,24 @@ impl Program {
     ) -> Self {
         self.named_struct_decls = named_struct_decls;
         self
+    }
+
+    /// Attaches declared-name provenance for the transported guest decls.
+    /// Keys must equal [`Self::named_struct_decls`]' keys; the append seam
+    /// fails closed on disagreement.
+    pub(crate) fn with_guest_type_declared_names(
+        mut self,
+        guest_type_declared_names: HashMap<String, String>,
+    ) -> Self {
+        self.guest_type_declared_names = guest_type_declared_names;
+        self
+    }
+
+    /// Declared source spelling for every guest type on this program, keyed by
+    /// internal name. Empty when the program carries no provenance (decoded or
+    /// hand-built programs), which selects the legacy key-only merge rule.
+    pub fn guest_type_declared_names(&self) -> &HashMap<String, String> {
+        &self.guest_type_declared_names
     }
 
     /// Guest/source named-struct declarations transported on this program.
@@ -1084,6 +1130,15 @@ impl Program {
                 limit: budget.max_appended_constants,
             });
         }
+
+        // Guest type-identity unification. Runs before any relocation reads a
+        // schema: prototype (below), cleanup, and decl-body schemas must all
+        // observe post-rename names. The declared names are retained on
+        // `Program` by the compiler, so this works for lowered/synthetic decls
+        // with no parser semantic index or declaration span.
+        let mut fragment = fragment;
+        let rename_plan = plan_guest_type_renames(self, &fragment, appended_entries)?;
+        apply_guest_type_renames(&mut fragment, &rename_plan);
 
         let delta_code = u32::try_from(self.code.len())
             .map_err(|_| AppendError::ProgramTooLarge("code length"))?;
@@ -1278,6 +1333,17 @@ impl Program {
             }
         }
 
+        // Declared-name provenance merges alongside the decl table it
+        // describes: after the rename plan above, every fragment provenance
+        // key is exactly a fragment decl key (or an adopted parent key), so the
+        // provenance ⇔ decl-table invariant holds for a later append.
+        let mut guest_type_declared_names = self.guest_type_declared_names.clone();
+        for (internal, declared) in &fragment.guest_type_declared_names {
+            guest_type_declared_names
+                .entry(internal.clone())
+                .or_insert_with(|| declared.clone());
+        }
+
         let mut type_map = self.type_map.clone();
         if let Some(fragment_map) = &fragment.type_map {
             let merged = type_map.get_or_insert_with(|| TypeMap {
@@ -1337,6 +1403,7 @@ impl Program {
             imports,
             host_import_schemas,
             named_struct_decls,
+            guest_type_declared_names,
             debug: self.debug.clone(),
             type_map,
             script_functions,
@@ -1371,6 +1438,274 @@ impl Program {
             .get_or_init(|| build_operand_type_hints(self.code.len(), self.type_map.as_ref()))
             .clone()
     }
+}
+
+/// Marker prefix distinguishing a declared-name-normalized schema leaf from any
+/// internal type name, so normalization can never conflate the two.
+const DECLARED_NAME_MARKER: char = '\u{1}';
+
+/// Deterministic name minted for a re-keyed appended guest type.
+///
+/// The compiler's only guest minting family is
+/// `__guest_type_m{module}_s{index}` (compile-local rank), so this family is
+/// un-mintable by any later compile *and* unknown to every host catalog. Host
+/// lookup wins on name collisions, so a fresh name must never be a catalog
+/// name.
+fn appended_guest_type_name(entry_ordinal: usize, ordinal: usize) -> String {
+    format!("__guest_type_append_e{entry_ordinal}_s{ordinal}")
+}
+
+/// One append's guest-type merge plan.
+struct GuestTypeRenamePlan {
+    /// Fragment internal name -> merged internal name (parent key or fresh).
+    renames: HashMap<String, String>,
+    /// Unified target -> the parent declaration the merge keeps verbatim.
+    adopted: HashMap<String, StructDecl>,
+}
+
+/// Fails closed when declared-name provenance and the guest decl table
+/// disagree. An orphaned entry is a compiler bug, never a silent fallback.
+fn check_guest_type_provenance(program: &Program) -> Result<(), AppendError> {
+    for internal in program.guest_type_declared_names.keys() {
+        if !program.named_struct_decls.contains_key(internal) {
+            return Err(AppendError::NamedStructProvenance(internal.clone().into()));
+        }
+    }
+    Ok(())
+}
+
+/// Internal name -> normalized declared-name leaf for `remap_type_schema_names`.
+fn declared_name_spellings(declared: &HashMap<String, String>) -> HashMap<String, String> {
+    declared
+        .iter()
+        .map(|(internal, name)| {
+            (
+                internal.clone(),
+                format!("{DECLARED_NAME_MARKER}decl:{name}"),
+            )
+        })
+        .collect()
+}
+
+/// Rewrites every nested `TypeSchema::Named` internal name to its declared
+/// spelling, producing a schema that is comparable across compiles.
+///
+/// `TypeSchema` is a finite tree: guest recursion lives in the name graph, so a
+/// `Named` leaf is never expanded and no cycle machinery is needed.
+fn declared_name_normalized_schema(
+    schema: &TypeSchema,
+    spellings: &HashMap<String, String>,
+) -> TypeSchema {
+    let mut normalized = schema.clone();
+    crate::compiler::linker::remap_type_schema_names(&mut normalized, spellings);
+    normalized
+}
+
+/// Two declarations denote the same type iff they share the declared name
+/// (checked by the caller), type parameters, origin, and declared-name-
+/// normalized body.
+fn same_declared_type(
+    lhs: &StructDecl,
+    lhs_spellings: &HashMap<String, String>,
+    rhs: &StructDecl,
+    rhs_spellings: &HashMap<String, String>,
+) -> bool {
+    lhs.type_params == rhs.type_params
+        && lhs.origin == rhs.origin
+        && declared_name_normalized_schema(&lhs.body_schema, lhs_spellings)
+            == declared_name_normalized_schema(&rhs.body_schema, rhs_spellings)
+}
+
+/// Plans the fragment-side renames that make the fragment's guest type
+/// declarations merge by identity instead of by compile-local rank.
+///
+/// Rules (fail-closed):
+/// - a fragment decl with no declared-name provenance keeps the legacy key-only
+///   rule (the caller's merge decides);
+/// - same declared name + equal `(type_params, origin, normalized body)` as a
+///   parent decl ⇒ unify onto the parent key (`min` candidate, deterministic).
+///   Another same-named parent decl with a *different* body is a legitimately
+///   distinct type from another module: untouched;
+/// - same declared name but no equal parent candidate ⇒
+///   [`AppendError::NamedStructConflict`], naming the declared type;
+/// - different declared name ⇒ never unified. A parent key collision is a rank
+///   artefact and carries no identity, so the fragment decl is re-keyed to an
+///   un-mintable fresh name.
+fn plan_guest_type_renames(
+    parent: &Program,
+    fragment: &Program,
+    entry_ordinal: usize,
+) -> Result<GuestTypeRenamePlan, AppendError> {
+    let mut plan = GuestTypeRenamePlan {
+        renames: HashMap::new(),
+        adopted: HashMap::new(),
+    };
+    // F2 applies to the parent regardless of the fragment: an orphaned
+    // provenance entry is a compiler bug, never a silent fallback.
+    check_guest_type_provenance(parent)?;
+    // F5: no fragment provenance means no declared identity to key on.
+    if fragment.guest_type_declared_names.is_empty() {
+        return Ok(plan);
+    }
+    check_guest_type_provenance(fragment)?;
+
+    let parent_spellings = declared_name_spellings(&parent.guest_type_declared_names);
+    let fragment_spellings = declared_name_spellings(&fragment.guest_type_declared_names);
+
+    // Parent candidates per declared name, in deterministic (sorted) order.
+    let mut sorted_parent = parent
+        .guest_type_declared_names
+        .iter()
+        .collect::<Vec<(&String, &String)>>();
+    sorted_parent.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+    let mut candidates: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (internal, declared) in sorted_parent {
+        candidates
+            .entry(declared.as_str())
+            .or_default()
+            .push(internal.as_str());
+    }
+
+    let mut sorted_fragment = fragment
+        .guest_type_declared_names
+        .iter()
+        .collect::<Vec<(&String, &String)>>();
+    sorted_fragment.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+
+    let mut normalized = HashMap::<&str, TypeSchema>::new();
+    let mut rekey = Vec::<&String>::new();
+    for (internal, declared) in sorted_fragment {
+        let fragment_decl = &fragment.named_struct_decls[internal];
+        let fragment_normalized =
+            declared_name_normalized_schema(&fragment_decl.body_schema, &fragment_spellings);
+        if let Some(parent_candidates) = candidates.get(declared.as_str()) {
+            let mut target: Option<&str> = None;
+            for candidate in parent_candidates {
+                let parent_decl = &parent.named_struct_decls[*candidate];
+                if same_declared_type(
+                    parent_decl,
+                    &parent_spellings,
+                    fragment_decl,
+                    &fragment_spellings,
+                ) {
+                    target = Some(match target {
+                        Some(previous) if previous < *candidate => previous,
+                        _ => *candidate,
+                    });
+                }
+            }
+            let Some(target) = target else {
+                return Err(AppendError::NamedStructConflict(declared.clone().into()));
+            };
+            plan.renames.insert(internal.clone(), target.to_string());
+            plan.adopted.insert(
+                target.to_string(),
+                parent.named_struct_decls[target].clone(),
+            );
+            normalized.insert(internal.as_str(), fragment_normalized);
+            continue;
+        }
+        if parent.named_struct_decls.contains_key(internal) {
+            rekey.push(internal);
+        }
+        normalized.insert(internal.as_str(), fragment_normalized);
+    }
+
+    if !rekey.is_empty() {
+        rekey.sort();
+        let mut ordinal = 0usize;
+        for internal in rekey {
+            loop {
+                let fresh = appended_guest_type_name(entry_ordinal, ordinal);
+                ordinal = ordinal
+                    .checked_add(1)
+                    .ok_or(AppendError::ProgramTooLarge("appended guest type names"))?;
+                if parent.named_struct_decls.contains_key(&fresh)
+                    || fragment.named_struct_decls.contains_key(&fresh)
+                    || plan.renames.values().any(|target| *target == fresh)
+                {
+                    continue;
+                }
+                plan.renames.insert(internal.clone(), fresh);
+                break;
+            }
+        }
+    }
+
+    // F3: two fragment decls may share a target only when they are the same
+    // declared type with a normalized-equal body.
+    let mut seen_targets = HashMap::<&str, &str>::new();
+    let sorted_renames = {
+        let mut entries = plan.renames.iter().collect::<Vec<(&String, &String)>>();
+        entries.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+        entries
+    };
+    for (source, target) in sorted_renames {
+        if let Some(previous) = seen_targets.insert(target.as_str(), source.as_str())
+            && (fragment.guest_type_declared_names.get(previous)
+                != fragment.guest_type_declared_names.get(source)
+                || normalized[previous] != normalized[source.as_str()])
+        {
+            let declared = fragment
+                .guest_type_declared_names
+                .get(source)
+                .cloned()
+                .unwrap_or_else(|| source.clone());
+            return Err(AppendError::NamedStructConflict(declared.into()));
+        }
+    }
+
+    Ok(plan)
+}
+
+/// Applies the planned renames to the owned fragment before any relocation
+/// reads a schema. Rewrites decl keys and `StructDecl.name`, decl bodies,
+/// prototype schemas, `RetCleanupLocal` schemas, `TypeMap.local_schemas`, and
+/// rekeys the fragment's declared-name provenance so the
+/// provenance ⇔ decl-table invariant survives a second append.
+fn apply_guest_type_renames(fragment: &mut Program, plan: &GuestTypeRenamePlan) {
+    if plan.renames.is_empty() {
+        return;
+    }
+    let renames = &plan.renames;
+    let mut decls = HashMap::with_capacity(fragment.named_struct_decls.len());
+    for (internal, mut decl) in std::mem::take(&mut fragment.named_struct_decls) {
+        let target = renames.get(&internal).cloned().unwrap_or(internal);
+        if let Some(adopted) = plan.adopted.get(&target) {
+            // A unified declaration keeps the parent's verbatim declaration:
+            // it is the same type by declared identity, and the parent body
+            // already uses parent names (the rename map must not touch it).
+            decls.insert(target, adopted.clone());
+            continue;
+        }
+        decl.name = target.clone();
+        crate::compiler::linker::remap_type_schema_names(&mut decl.body_schema, renames);
+        decls.insert(target, decl);
+    }
+    fragment.named_struct_decls = decls;
+
+    for prototype in &mut fragment.callable_prototypes {
+        if let Some(schema) = prototype.schema.as_mut() {
+            crate::compiler::linker::remap_type_schema_names(schema, renames);
+        }
+    }
+    for cleanup in &mut fragment.ret_cleanups {
+        for local in &mut cleanup.locals {
+            crate::compiler::linker::remap_type_schema_names(&mut local.schema, renames);
+        }
+    }
+    if let Some(map) = fragment.type_map.as_mut() {
+        for schema in map.local_schemas.iter_mut().flatten() {
+            crate::compiler::linker::remap_type_schema_names(schema, renames);
+        }
+    }
+
+    let mut declared_names = HashMap::with_capacity(fragment.guest_type_declared_names.len());
+    for (internal, declared) in std::mem::take(&mut fragment.guest_type_declared_names) {
+        let target = renames.get(&internal).cloned().unwrap_or(internal);
+        declared_names.entry(target).or_insert(declared);
+    }
+    fragment.guest_type_declared_names = declared_names;
 }
 
 /// Rebases one host-import call index for an appended fragment.

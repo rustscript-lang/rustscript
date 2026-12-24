@@ -2635,6 +2635,7 @@ mod closure_binding_interference_tests {
             host_api_metadata: None,
             semantic_index: None,
             parsed_semantic_index: None,
+            guest_type_declared_names: HashMap::new(),
             catalog_visibility: None,
             lexer_tokens: Vec::new(),
         }

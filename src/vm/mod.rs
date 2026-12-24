@@ -547,6 +547,18 @@ fn compute_program_cache_key(program: &Program) -> u64 {
         decl.type_params.hash(&mut hasher);
         hash_type_schema(&decl.body_schema, &mut hasher);
     }
+    // Declared names select a different merge outcome at the fragment seam, so
+    // they are program identity. Hashed only when present: programs without
+    // guest types keep their pre-change cache key exactly.
+    if !program.guest_type_declared_names.is_empty() {
+        let mut declared_names = program.guest_type_declared_names.iter().collect::<Vec<_>>();
+        declared_names.sort_unstable_by_key(|(internal, _)| *internal);
+        declared_names.len().hash(&mut hasher);
+        for (internal, declared) in declared_names {
+            internal.hash(&mut hasher);
+            declared.hash(&mut hasher);
+        }
+    }
     program.ret_cleanups.len().hash(&mut hasher);
     for plan in &program.ret_cleanups {
         plan.site.hash(&mut hasher);
