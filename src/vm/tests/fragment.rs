@@ -1717,3 +1717,487 @@ fn fragment_reentrant_stack_borrowed_host_dispatch_is_rejected() {
         "the rejected entry never ran"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Guest type-name unification at the append seam
+// ---------------------------------------------------------------------------
+
+use crate::compiler::ir::StructDeclOrigin;
+
+fn guest_decl(name: &str, body: TypeSchema) -> StructDecl {
+    StructDecl {
+        name: name.to_string(),
+        type_params: Vec::new(),
+        body_schema: body,
+        origin: StructDeclOrigin::Guest,
+    }
+}
+
+/// Compiles through the module-loading pipeline, which is the path that mints
+/// internal guest type names (`__guest_type_m{module}_s{rank}`) and records
+/// declared-name provenance. Plain `compile_source` keeps declared spellings.
+fn compile_through_modules(source: &str) -> crate::compiler::CompiledProgram {
+    crate::compile_source_with_flavor_and_options(
+        source,
+        crate::SourceFlavor::RustScript,
+        crate::CompileSourceFileOptions::default(),
+    )
+    .expect("module-pipeline compile")
+}
+
+/// Builds the shape the compiler emits for lowered/synthetic guest decls:
+/// canonical internal names with no parser semantic index and no declaration
+/// span, plus the declared-name provenance the linker records for them.
+fn injected_guest_program(decls: &[(&str, &str, TypeSchema)]) -> Program {
+    let mut table = HashMap::new();
+    let mut names = HashMap::new();
+    for (internal, declared, body) in decls {
+        table.insert(internal.to_string(), guest_decl(internal, body.clone()));
+        names.insert(internal.to_string(), declared.to_string());
+    }
+    Program::new(Vec::new(), vec![OpCode::Ret as u8])
+        .with_named_struct_decls(table)
+        .with_guest_type_declared_names(names)
+}
+
+/// Legacy programs carry no declared-name provenance.
+fn legacy_guest_program(decls: &[(&str, TypeSchema)]) -> Program {
+    let mut table = HashMap::new();
+    for (internal, body) in decls {
+        table.insert(internal.to_string(), guest_decl(internal, body.clone()));
+    }
+    Program::new(Vec::new(), vec![OpCode::Ret as u8]).with_named_struct_decls(table)
+}
+
+fn assert_provenance_matches_decls(program: &Program) {
+    let decls = program.named_struct_decls();
+    let names = program.guest_type_declared_names();
+    assert_eq!(names.len(), decls.len(), "every decl has provenance");
+    for key in decls.keys() {
+        assert!(names.contains_key(key), "provenance covers {key}");
+    }
+}
+
+#[test]
+fn append_unifies_injected_decls_without_semantic_index_across_shifted_ranks() {
+    // Parent: Alpha -> m0_s0, Row { a: Alpha } -> m0_s1.
+    let parent = injected_guest_program(&[
+        ("__guest_type_m0_s0", "Alpha", TypeSchema::Int),
+        (
+            "__guest_type_m0_s1",
+            "Row",
+            TypeSchema::Named("__guest_type_m0_s0".into(), Vec::new()),
+        ),
+    ]);
+    // Fragment: Row { a: Alpha } -> m0_s0, Alpha -> m0_s1 (ranks shifted).
+    let fragment = injected_guest_program(&[
+        (
+            "__guest_type_m0_s0",
+            "Row",
+            TypeSchema::Named("__guest_type_m0_s1".into(), Vec::new()),
+        ),
+        ("__guest_type_m0_s1", "Alpha", TypeSchema::Int),
+    ]);
+    assert_provenance_matches_decls(&parent);
+    assert_provenance_matches_decls(&fragment);
+
+    let merged = parent
+        .append_fragment(fragment, 0, Some("realm"), &FragmentBudget::default())
+        .expect("declared-name unify must succeed");
+    let decls = merged.program.named_struct_decls();
+    assert_eq!(decls.len(), 2);
+    assert_eq!(decls["__guest_type_m0_s0"].body_schema, TypeSchema::Int);
+    assert_eq!(
+        decls["__guest_type_m0_s1"].body_schema,
+        TypeSchema::Named("__guest_type_m0_s0".into(), Vec::new()),
+        "the unified Row keeps the parent body, rewritten away from the fragment rank"
+    );
+    assert!(!decls.contains_key("__guest_type_append_e1_s0"));
+    assert_provenance_matches_decls(&merged.program);
+    assert_eq!(
+        merged.program.guest_type_declared_names()["__guest_type_m0_s1"],
+        "Row"
+    );
+}
+
+#[test]
+fn append_rekeys_a_fragment_only_type_without_colliding() {
+    // Parent Alpha -> s0; fragment Row { a: int } -> s0: same rank, different
+    // declared type. The key collision carries no identity.
+    let parent = injected_guest_program(&[("__guest_type_m0_s0", "Alpha", TypeSchema::Int)]);
+    let fragment = injected_guest_program(&[("__guest_type_m0_s0", "Row", TypeSchema::Int)]);
+    let merged = parent
+        .append_fragment(fragment, 0, Some("realm"), &FragmentBudget::default())
+        .expect("different declared names never conflict");
+    let decls = merged.program.named_struct_decls();
+    assert_eq!(decls.len(), 2);
+    assert!(decls.contains_key("__guest_type_m0_s0"));
+    assert!(decls.contains_key("__guest_type_append_e1_s0"));
+    assert_eq!(decls["__guest_type_m0_s0"].name, "__guest_type_m0_s0");
+    assert_eq!(
+        decls["__guest_type_append_e1_s0"].name,
+        "__guest_type_append_e1_s0"
+    );
+    assert_eq!(
+        decls["__guest_type_append_e1_s0"].body_schema,
+        TypeSchema::Int
+    );
+    assert_provenance_matches_decls(&merged.program);
+    assert_eq!(
+        merged.program.guest_type_declared_names()["__guest_type_append_e1_s0"],
+        "Row"
+    );
+}
+
+#[test]
+fn append_repeatedly_keeps_the_provenance_invariant() {
+    let parent = injected_guest_program(&[
+        ("__guest_type_m0_s0", "Alpha", TypeSchema::Int),
+        ("__guest_type_m0_s1", "Row", TypeSchema::Int),
+    ]);
+    let first_fragment =
+        injected_guest_program(&[("__guest_type_m0_s0", "Extra", TypeSchema::String)]);
+    let first = parent
+        .append_fragment(first_fragment, 0, Some("one"), &FragmentBudget::default())
+        .expect("first append");
+    assert_provenance_matches_decls(&first.program);
+    assert_eq!(
+        first.program.guest_type_declared_names()["__guest_type_append_e1_s0"],
+        "Extra"
+    );
+
+    // Second append declares the same `Extra` type at a different rank: it
+    // must unify onto the first append's name, and provenance must follow.
+    let second_fragment =
+        injected_guest_program(&[("__guest_type_m0_s1", "Extra", TypeSchema::String)]);
+    let second = first
+        .program
+        .append_fragment(second_fragment, 0, Some("two"), &FragmentBudget::default())
+        .expect("second append");
+    assert_provenance_matches_decls(&second.program);
+    assert_eq!(second.program.named_struct_decls().len(), 3);
+    assert!(
+        second
+            .program
+            .named_struct_decls()
+            .contains_key("__guest_type_append_e1_s0")
+    );
+    assert_eq!(
+        second.program.guest_type_declared_names()["__guest_type_append_e1_s0"],
+        "Extra"
+    );
+}
+
+#[test]
+fn append_rejects_same_declared_name_with_different_body() {
+    // Real compile: identical rank sets, genuinely different declared types.
+    let parent = compile_through_modules("struct Row { a: int } 1;");
+    let fragment = compile_through_modules("struct Row { b: string } 2;");
+    let error = parent
+        .program
+        .append_fragment(
+            fragment.program,
+            fragment.locals,
+            Some("realm"),
+            &FragmentBudget::default(),
+        )
+        .expect_err("declared-name drift must fail closed");
+    assert!(
+        matches!(&error, AppendError::NamedStructConflict(name) if name.as_ref() == "Row"),
+        "the error names the declared type, got {error:?}"
+    );
+    assert!(format!("{error}").contains("Row"));
+
+    // Same rule for injected (index-None) decls.
+    let parent = injected_guest_program(&[("__guest_type_m0_s0", "Row", TypeSchema::Int)]);
+    let fragment = injected_guest_program(&[("__guest_type_m0_s0", "Row", TypeSchema::String)]);
+    let error = parent
+        .append_fragment(fragment, 0, Some("realm"), &FragmentBudget::default())
+        .expect_err("drift must fail closed");
+    assert!(matches!(&error, AppendError::NamedStructConflict(name) if name.as_ref() == "Row"));
+}
+
+#[test]
+fn append_keeps_same_shape_different_declared_names_distinct() {
+    // Parent `struct Alpha { a: int }`, fragment `struct Row { a: int }`:
+    // body-identical, declared-name-distinct ⇒ never unified.
+    let parent = compile_through_modules("struct Alpha { a: int } 1;");
+    let fragment = compile_through_modules("struct Row { a: int } 2;");
+    let merged = parent
+        .program
+        .append_fragment(
+            fragment.program,
+            fragment.locals,
+            Some("realm"),
+            &FragmentBudget::default(),
+        )
+        .expect("distinct declared names must not conflict");
+    let decls = merged.program.named_struct_decls();
+    assert_eq!(decls.len(), 2);
+    assert!(decls.contains_key("__guest_type_m0_s0"));
+    assert!(decls.contains_key("__guest_type_append_e1_s0"));
+    assert_eq!(
+        merged.program.guest_type_declared_names()["__guest_type_m0_s0"],
+        "Alpha"
+    );
+    assert_eq!(
+        merged.program.guest_type_declared_names()["__guest_type_append_e1_s0"],
+        "Row"
+    );
+}
+
+#[test]
+fn append_resolves_ambiguous_parent_candidates_by_normalized_body() {
+    // The declared name is not module-qualified: two parent modules may declare
+    // distinct types under one spelling. It is "ambiguous" only parent-side, and
+    // same-name + unequal is NOT automatically drift at the seam.
+    let parent = injected_guest_program(&[
+        ("__guest_type_m1_s0", "Row", TypeSchema::Int),
+        ("__guest_type_m2_s0", "Row", TypeSchema::String),
+    ]);
+    let matching = injected_guest_program(&[("__guest_type_m0_s0", "Row", TypeSchema::Int)]);
+    let merged = parent
+        .clone()
+        .append_fragment(matching, 0, Some("realm"), &FragmentBudget::default())
+        .expect("the equal candidate resolves");
+    let decls = merged.program.named_struct_decls();
+    assert_eq!(decls.len(), 2);
+    assert_eq!(decls["__guest_type_m1_s0"].body_schema, TypeSchema::Int);
+    assert_eq!(decls["__guest_type_m2_s0"].body_schema, TypeSchema::String);
+    assert_eq!(
+        merged.program.guest_type_declared_names()["__guest_type_m1_s0"],
+        "Row"
+    );
+
+    let drifting = injected_guest_program(&[("__guest_type_m0_s0", "Row", TypeSchema::Bool)]);
+    let error = parent
+        .append_fragment(drifting, 0, Some("realm"), &FragmentBudget::default())
+        .expect_err("no candidate matches the fragment body");
+    assert!(matches!(&error, AppendError::NamedStructConflict(name) if name.as_ref() == "Row"));
+}
+
+#[test]
+fn append_unifies_recursive_named_type() {
+    // Node { next: Option<Node> } at shifted ranks: recursion lives in the
+    // name graph, the schema is a finite tree.
+    let parent = injected_guest_program(&[
+        ("__guest_type_m0_s0", "Alpha", TypeSchema::Int),
+        (
+            "__guest_type_m0_s1",
+            "Node",
+            TypeSchema::Option(Box::new(TypeSchema::Named(
+                "__guest_type_m0_s1".into(),
+                Vec::new(),
+            ))),
+        ),
+    ]);
+    let fragment = injected_guest_program(&[(
+        "__guest_type_m0_s0",
+        "Node",
+        TypeSchema::Option(Box::new(TypeSchema::Named(
+            "__guest_type_m0_s0".into(),
+            Vec::new(),
+        ))),
+    )]);
+    let merged = parent
+        .append_fragment(fragment, 0, Some("realm"), &FragmentBudget::default())
+        .expect("recursive unify");
+    let decls = merged.program.named_struct_decls();
+    assert_eq!(decls.len(), 2);
+    let body = &decls["__guest_type_m0_s1"].body_schema;
+    assert_eq!(
+        body,
+        &TypeSchema::Option(Box::new(TypeSchema::Named(
+            "__guest_type_m0_s1".into(),
+            Vec::new(),
+        )))
+    );
+    let resolved = resolve_named_struct_body(&HashMap::new(), decls, "__guest_type_m0_s1", &[])
+        .expect("self-referential body resolves");
+    assert_eq!(&resolved, body);
+    assert_provenance_matches_decls(&merged.program);
+}
+
+#[test]
+fn append_rewrites_nested_named_references_in_decl_body() {
+    // Parent: Aaa -> s0, Inner -> s1, Outer { i: Inner } -> s2.
+    // Fragment: Inner -> s0, Outer { i: Inner } -> s1 (shifted by one).
+    let parent = compile_through_modules(
+        "struct Aaa { z: int } struct Inner { a: int } struct Outer { i: Inner } 1;",
+    );
+    let fragment = compile_through_modules("struct Inner { a: int } struct Outer { i: Inner } 2;");
+    let merged = parent
+        .program
+        .append_fragment(
+            fragment.program,
+            fragment.locals,
+            Some("realm"),
+            &FragmentBudget::default(),
+        )
+        .expect("nested declared types unify");
+    let decls = merged.program.named_struct_decls();
+    assert_eq!(decls.len(), 3);
+    // The fragment's stale `Inner` rank was s0, which is the parent's Aaa.
+    for (key, decl) in decls {
+        assert!(
+            !format!("{:?}", decl.body_schema).contains("__guest_type_m0_s0"),
+            "{key} body still names the fragment rank"
+        );
+    }
+    assert_eq!(
+        decls["__guest_type_m0_s2"],
+        parent.program.named_struct_decls()["__guest_type_m0_s2"]
+    );
+}
+
+#[test]
+fn append_rewrites_prototype_and_cleanup_schemas() {
+    let parent = injected_guest_program(&[
+        ("__guest_type_m0_s0", "Alpha", TypeSchema::Int),
+        ("__guest_type_m0_s1", "Row", TypeSchema::Int),
+    ]);
+    let mut fragment = injected_guest_program(&[
+        ("__guest_type_m0_s0", "Row", TypeSchema::Int),
+        ("__guest_type_m0_s1", "Alpha", TypeSchema::Int),
+    ]);
+    fragment = fragment.with_callable_metadata(
+        vec![ScriptFunction {
+            entry_ip: 0,
+            end_ip: 1,
+        }],
+        vec![CallablePrototype {
+            kind: CallableKind::FunctionItem,
+            target: crate::CallableTarget::ScriptFunction(0),
+            arity: 0,
+            frame_local_count: 0,
+            parameter_slots: Vec::new(),
+            capture_source_slots: Vec::new(),
+            capture_slots: Vec::new(),
+            capture_modes: Vec::new(),
+            self_slot: None,
+            schema: Some(TypeSchema::Named("__guest_type_m0_s0".into(), Vec::new())),
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    fragment.ret_cleanups = vec![RetCleanupPlan {
+        site: 0,
+        locals: vec![RetCleanupLocal {
+            slot: 0,
+            schema: TypeSchema::Named("__guest_type_m0_s0".into(), Vec::new()),
+        }],
+    }];
+
+    let merged = parent
+        .append_fragment(fragment, 0, Some("realm"), &FragmentBudget::default())
+        .expect("prototype/cleanup rewrite");
+    assert_eq!(
+        merged.program.callable_prototypes[0].schema,
+        Some(TypeSchema::Named("__guest_type_m0_s1".into(), Vec::new())),
+        "function signatures follow the unified Row key"
+    );
+    assert_eq!(
+        merged.program.ret_cleanups[0].locals[0].schema,
+        TypeSchema::Named("__guest_type_m0_s1".into(), Vec::new()),
+        "cleanup schemas follow the unified Row key"
+    );
+}
+
+#[test]
+fn append_without_provenance_keeps_the_conflict_rule() {
+    let parent = legacy_guest_program(&[("__guest_type_m0_s0", TypeSchema::Int)]);
+    let equal = legacy_guest_program(&[("__guest_type_m0_s0", TypeSchema::Int)]);
+    let merged = parent
+        .append_fragment(equal, 0, None, &FragmentBudget::default())
+        .expect("equal legacy bodies dedupe");
+    assert_eq!(merged.program.named_struct_decls().len(), 1);
+    assert!(merged.program.guest_type_declared_names().is_empty());
+
+    let drifted = legacy_guest_program(&[("__guest_type_m0_s0", TypeSchema::String)]);
+    let error = parent
+        .append_fragment(drifted, 0, None, &FragmentBudget::default())
+        .expect_err("legacy unequal bodies still fail closed");
+    assert!(
+        matches!(&error, AppendError::NamedStructConflict(name) if name.as_ref() == "__guest_type_m0_s0")
+    );
+}
+
+#[test]
+fn appended_guest_type_names_use_the_un_mintable_prefix() {
+    let parent = injected_guest_program(&[("__guest_type_m0_s0", "Alpha", TypeSchema::Int)]);
+    let fragment = injected_guest_program(&[("__guest_type_m0_s0", "Row", TypeSchema::Int)]);
+    let first = parent
+        .clone()
+        .append_fragment(fragment.clone(), 0, Some("a"), &FragmentBudget::default())
+        .expect("first append");
+    let second = parent
+        .append_fragment(fragment, 0, Some("b"), &FragmentBudget::default())
+        .expect("identical second append");
+    for merged in [&first, &second] {
+        assert!(
+            merged
+                .program
+                .named_struct_decls()
+                .contains_key("__guest_type_append_e1_s0")
+        );
+    }
+    assert_eq!(
+        first.program.named_struct_decls(),
+        second.program.named_struct_decls(),
+        "fresh names are deterministic across identical appends"
+    );
+
+    // A further append of a different re-keyed type mints the next entry
+    // ordinal; the family stays strictly ordered.
+    let third = injected_guest_program(&[("__guest_type_m0_s0", "Other", TypeSchema::Int)]);
+    let merged = first
+        .program
+        .append_fragment(third, 0, Some("c"), &FragmentBudget::default())
+        .expect("third append");
+    assert_eq!(
+        merged.program.guest_type_declared_names()["__guest_type_append_e2_s0"],
+        "Other"
+    );
+}
+
+#[test]
+fn append_unifies_compiled_declared_types_across_shifted_ranks() {
+    // The measured realm shape: same declared type at different ranks.
+    let parent = compile_through_modules("struct Alpha { a: int } struct Row { a: int } 1;");
+    let fragment = compile_through_modules("struct Row { a: int } 2;");
+    assert_eq!(
+        parent.program.guest_type_declared_names().len(),
+        2,
+        "compiled programs retain declared-name provenance"
+    );
+    let merged = parent
+        .program
+        .append_fragment(
+            fragment.program,
+            fragment.locals,
+            Some("realm"),
+            &FragmentBudget::default(),
+        )
+        .expect("shifted ranks now merge");
+    let decls = merged.program.named_struct_decls();
+    assert_eq!(decls.len(), 2);
+    assert!(
+        decls.contains_key("__guest_type_m0_s1"),
+        "parent Row key kept"
+    );
+    assert_eq!(
+        decls["__guest_type_m0_s0"],
+        parent.program.named_struct_decls()["__guest_type_m0_s0"],
+        "m0_s0 still is the parent's Alpha, untouched by the fragment's Row rank"
+    );
+    assert_eq!(
+        merged.program.guest_type_declared_names()["__guest_type_m0_s1"],
+        "Row"
+    );
+    assert!(
+        !decls
+            .keys()
+            .any(|key| key.starts_with("__guest_type_append_"))
+    );
+    assert_provenance_matches_decls(&merged.program);
+}

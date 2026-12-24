@@ -87,6 +87,7 @@ impl SyntheticPlugin {
             parsed_semantic_index: None,
             catalog_visibility: None,
             lexer_tokens: Vec::new(),
+            guest_type_declared_names: Default::default(),
         }
     }
 }
@@ -374,6 +375,7 @@ fn result_ir() -> FrontendIr {
         parsed_semantic_index: None,
         catalog_visibility: None,
         lexer_tokens: Vec::new(),
+        guest_type_declared_names: Default::default(),
     }
 }
 
@@ -877,6 +879,7 @@ fn contextual_result_ir() -> FrontendIr {
         parsed_semantic_index: None,
         catalog_visibility: None,
         lexer_tokens: Vec::new(),
+        guest_type_declared_names: Default::default(),
     }
 }
 
@@ -999,6 +1002,7 @@ fn captured_result_ir() -> FrontendIr {
         parsed_semantic_index: None,
         catalog_visibility: None,
         lexer_tokens: Vec::new(),
+        guest_type_declared_names: Default::default(),
     }
 }
 
@@ -1181,6 +1185,7 @@ fn guest_box_ir(field: &str, payload: Expr) -> FrontendIr {
         parsed_semantic_index: None,
         catalog_visibility: None,
         lexer_tokens: Vec::new(),
+        guest_type_declared_names: Default::default(),
     }
 }
 
@@ -1335,6 +1340,7 @@ impl SourcePlugin for NullDeletePlugin {
             parsed_semantic_index: None,
             catalog_visibility: None,
             lexer_tokens: Vec::new(),
+            guest_type_declared_names: Default::default(),
         })
     }
 }
@@ -1448,6 +1454,7 @@ impl SourcePlugin for ProvenanceNullDeletePlugin {
             }),
             catalog_visibility: None,
             lexer_tokens: Vec::new(),
+            guest_type_declared_names: Default::default(),
         };
         Ok(parsed)
     }
