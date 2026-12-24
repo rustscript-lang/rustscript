@@ -1752,6 +1752,9 @@ impl HostFunctionRegistry {
             &vm.program.host_import_schemas,
         )?;
         self.bind_vm_with_plan(vm, &plan)?;
+        // Retain the registry snapshot so an append that adds imports after
+        // this binding can register only the new suffix.
+        vm.host.bound_registry = Some(self.clone());
         if let Some(composition) = self.standard_composition.as_ref() {
             vm.host.standard_composition = Some(Arc::clone(composition));
         }
@@ -1972,54 +1975,103 @@ impl HostFunctionRegistry {
         }
 
         vm.host.host_functions.reserve(plan.registry_slots.len());
-        for &registry_slot in &plan.registry_slots {
-            let entry = self
-                .entries
-                .get(registry_slot as usize)
-                .ok_or(VmError::InvalidCall(registry_slot))?;
-            match &entry.kind {
-                RegistryEntryKind::Factory(factory) => {
-                    vm.register_function(factory());
-                }
-                RegistryEntryKind::Static(function) => {
-                    vm.register_static_function(*function);
-                }
-                RegistryEntryKind::StackFactory(factory) => {
-                    vm.register_stack_function(factory());
-                }
-                RegistryEntryKind::StackStatic(function) => {
-                    vm.register_static_stack_function(*function);
-                }
-                RegistryEntryKind::ArgsFactory(factory) => {
-                    vm.register_args_function(factory());
-                }
-                RegistryEntryKind::ArgsStatic(function) => {
-                    vm.register_static_args_function(*function);
-                }
-                RegistryEntryKind::ArgsStaticNonYielding(function) => {
-                    vm.register_static_non_yielding_args_function(*function);
-                }
-                RegistryEntryKind::OwnedFactory(factory) => {
-                    let function = factory(OwnedHostContext { registry: self });
-                    let function: Box<dyn HostOwnedFunction> = match entry.schema.as_ref() {
-                        Some(schema) if schema_requires_guard(schema) => {
-                            Box::new(GuardedOwnedHostFunction {
-                                inner: function,
-                                schema: schema.clone(),
-                            })
-                        }
-                        _ => function,
-                    };
-                    vm.register_owned_function(function);
-                }
-            }
-            let host_slot = vm.host.host_function_schemas.len() - 1;
-            if let Some(schema) = vm.host.host_function_schemas.get_mut(host_slot) {
-                *schema = plan.registry_schemas.get(host_slot).cloned().flatten();
-            }
+        for (offset, &registry_slot) in plan.registry_slots.iter().enumerate() {
+            let schema = plan.registry_schemas.get(offset).cloned().flatten();
+            self.register_plan_entry(vm, registry_slot, schema)?;
         }
         vm.set_default_host_fallback_enabled(false);
         vm.host.named_struct_schemas = Arc::clone(&self.named_struct_schemas);
+        vm.host.allowed_builtin_calls = plan.allowed_builtin_calls.clone();
+        vm.host.allow_default_builtin_capabilities = plan.allow_default_builtin_capabilities;
+        vm.host.allowed_host_function_slots = plan.allowed_host_function_slots.clone();
+        vm.host.allow_default_host_capabilities = plan.allow_default_host_capabilities;
+        vm.install_resolved_calls(plan.resolved_calls.clone())?;
+        Ok(())
+    }
+
+    /// Registers one registry entry at the next positional host slot and
+    /// attaches the plan's catalog schema to it.
+    fn register_plan_entry(
+        &self,
+        vm: &mut Vm,
+        registry_slot: u16,
+        schema: Option<HostImportSchema>,
+    ) -> VmResult<()> {
+        let entry = self
+            .entries
+            .get(registry_slot as usize)
+            .ok_or(VmError::InvalidCall(registry_slot))?;
+        match &entry.kind {
+            RegistryEntryKind::Factory(factory) => {
+                vm.register_function(factory());
+            }
+            RegistryEntryKind::Static(function) => {
+                vm.register_static_function(*function);
+            }
+            RegistryEntryKind::StackFactory(factory) => {
+                vm.register_stack_function(factory());
+            }
+            RegistryEntryKind::StackStatic(function) => {
+                vm.register_static_stack_function(*function);
+            }
+            RegistryEntryKind::ArgsFactory(factory) => {
+                vm.register_args_function(factory());
+            }
+            RegistryEntryKind::ArgsStatic(function) => {
+                vm.register_static_args_function(*function);
+            }
+            RegistryEntryKind::ArgsStaticNonYielding(function) => {
+                vm.register_static_non_yielding_args_function(*function);
+            }
+            RegistryEntryKind::OwnedFactory(factory) => {
+                let function = factory(OwnedHostContext { registry: self });
+                let function: Box<dyn HostOwnedFunction> = match entry.schema.as_ref() {
+                    Some(schema) if schema_requires_guard(schema) => {
+                        Box::new(GuardedOwnedHostFunction {
+                            inner: function,
+                            schema: schema.clone(),
+                        })
+                    }
+                    _ => function,
+                };
+                vm.register_owned_function(function);
+            }
+        }
+        let host_slot = vm.host.host_function_schemas.len() - 1;
+        if let Some(slot) = vm.host.host_function_schemas.get_mut(host_slot) {
+            *slot = schema;
+        }
+        Ok(())
+    }
+
+    /// Binds imports that an append added after this registry already bound
+    /// `vm` positionally.
+    ///
+    /// The retained registry re-plans the merged import table: an appended
+    /// import the registry knows is registered in the next free slot, and
+    /// `resolved_calls` is rebuilt from the plan, so adopted (deduped) and
+    /// appended slots both resolve. The positional table must still be exactly
+    /// this registry's plan prefix — a table bound some other way keeps a
+    /// different `bound_registry` or none, and is refused rather than having
+    /// live imports silently rebound.
+    pub(super) fn extend_vm_bindings(&self, vm: &mut Vm) -> VmResult<()> {
+        let plan = self.prepare_shared_plan_with_schemas(
+            &vm.program.imports,
+            &vm.program.host_import_schemas,
+        )?;
+        let bound = vm.host.host_functions.len();
+        if plan.registry_slots.len() < bound {
+            return Err(VmError::HostError(
+                "host binding extension does not cover the bound host table".to_string(),
+            ));
+        }
+        vm.host
+            .host_functions
+            .reserve(plan.registry_slots.len() - bound);
+        for (offset, &registry_slot) in plan.registry_slots.iter().enumerate().skip(bound) {
+            let schema = plan.registry_schemas.get(offset).cloned().flatten();
+            self.register_plan_entry(vm, registry_slot, schema)?;
+        }
         vm.host.allowed_builtin_calls = plan.allowed_builtin_calls.clone();
         vm.host.allow_default_builtin_capabilities = plan.allow_default_builtin_capabilities;
         vm.host.allowed_host_function_slots = plan.allowed_host_function_slots.clone();
@@ -4842,6 +4894,15 @@ impl Vm {
         }
 
         let use_legacy_order = self.host.host_function_symbols.is_empty();
+        if use_legacy_order
+            && self.program.imports.len() > self.host.host_functions.len()
+            && let Some(registry) = self.host.bound_registry.clone()
+        {
+            // A plan-bound table is positional and append-only. Imports an
+            // append added after that binding are registered from the retained
+            // registry in the next free slots instead of refusing the call.
+            return registry.extend_vm_bindings(self);
+        }
         let mut resolved = Vec::with_capacity(self.program.imports.len());
         let imports = self.program.imports.clone();
         for (index, import) in imports.iter().enumerate() {

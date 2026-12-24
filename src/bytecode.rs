@@ -703,6 +703,9 @@ pub enum AppendError {
     /// A `CallScript`/host-callable target is outside the fragment's own id
     /// space.
     InvalidCallablePrototype(u32),
+    /// A `Call` operand or host-callable target names a fragment import index
+    /// the fragment's own import table does not declare.
+    InvalidHostImport(usize),
     /// Two fragments (or a fragment and the parent) declare one struct name
     /// with different shapes. Merging is fail-closed, never "last wins". The
     /// name is the declared type when provenance exists, otherwise the
@@ -738,6 +741,9 @@ impl std::fmt::Display for AppendError {
             }
             AppendError::InvalidCallablePrototype(id) => {
                 write!(f, "fragment call targets unknown prototype {id}")
+            }
+            AppendError::InvalidHostImport(index) => {
+                write!(f, "fragment call targets unknown host import {index}")
             }
             AppendError::NamedStructConflict(name) => {
                 write!(f, "conflicting named struct declaration '{name}'")
@@ -1059,6 +1065,14 @@ impl Program {
     /// `fragment.local_count`. Everything appended is numbered after the
     /// parent's ids, so every pre-existing prototype/script/constant/import id
     /// and code ip keeps its value.
+    ///
+    /// Host imports are merged by identity, not by position: a fragment import
+    /// that matches an already-merged import (name, arity, return type and
+    /// catalog schema) reuses that slot, and every fragment `Call` /
+    /// `CallableTarget::HostImport` operand is relocated onto it. Only a
+    /// genuinely new identity extends the table, so appending the same names
+    /// again never grows the import table and a plan-bound VM keeps resolving
+    /// the same slots.
     pub fn append_fragment(
         &self,
         fragment: Program,
@@ -1140,12 +1154,17 @@ impl Program {
         let rename_plan = plan_guest_type_renames(self, &fragment, appended_entries)?;
         apply_guest_type_renames(&mut fragment, &rename_plan);
 
+        // Import adoption. A fragment import that names an existing merged
+        // import (same name, arity, return type and catalog identity) reuses
+        // that slot; only genuinely new names extend the table. This must run
+        // against the post-rename fragment, and before any relocation reads an
+        // import index.
+        let import_plan = plan_fragment_imports(self, &fragment)?;
+
         let delta_code = u32::try_from(self.code.len())
             .map_err(|_| AppendError::ProgramTooLarge("code length"))?;
         let delta_const = u32::try_from(self.constants.len())
             .map_err(|_| AppendError::ProgramTooLarge("constant count"))?;
-        let delta_import = u16::try_from(self.imports.len())
-            .map_err(|_| AppendError::ProgramTooLarge("host import count"))?;
         let delta_proto = u32::try_from(self.callable_prototypes.len())
             .map_err(|_| AppendError::ProgramTooLarge("callable prototype count"))?;
         let delta_script = u32::try_from(self.script_functions.len())
@@ -1187,7 +1206,7 @@ impl Program {
             delta_code,
             delta_const,
             delta_proto,
-            delta_import,
+            &import_plan.slots,
         )?;
         let relocated_code_len = u32::try_from(relocated_code.len())
             .map_err(|_| AppendError::ProgramTooLarge("fragment code length"))?;
@@ -1201,28 +1220,12 @@ impl Program {
         let mut constants = self.constants.clone();
         constants.extend(fragment.constants.iter().cloned());
 
-        let mut imports = self.imports.clone();
-        imports.extend(fragment.imports.iter().cloned());
-
-        // Host import schemas: an empty side means "legacy name/arity only".
-        // Pad each side to its own import count before concatenating so that
-        // `execute_host_call`'s slot indexing stays aligned with `imports`.
-        let parent_schemas = if self.host_import_schemas.is_empty() {
-            vec![None; self.imports.len()]
-        } else {
-            self.host_import_schemas.clone()
-        };
-        let fragment_schemas = if fragment.host_import_schemas.is_empty() {
-            vec![None; fragment.imports.len()]
-        } else {
-            fragment.host_import_schemas.clone()
-        };
-        let mut host_import_schemas = parent_schemas;
-        host_import_schemas.extend(fragment_schemas);
-        if host_import_schemas.iter().all(Option::is_none) {
-            // Preserve legacy "no schema table" representation exactly.
-            host_import_schemas.clear();
-        }
+        // Host import schemas come from the merge plan: adopted slots keep the
+        // parent's identity (upgraded from legacy `None` when the fragment
+        // carries the full catalog schema), appended slots carry the fragment's.
+        // An all-`None` table stays the empty legacy representation.
+        let imports = import_plan.imports;
+        let host_import_schemas = import_plan.schemas;
 
         let mut script_functions = self.script_functions.clone();
         for function in &fragment.script_functions {
@@ -1252,15 +1255,12 @@ impl Program {
                         )?);
                 }
                 CallableTarget::HostImport(index) => {
-                    // Builtin call ids are immutable; only host slots rebase.
-                    relocated.target = CallableTarget::HostImport(
-                        relocate_host_call_index(index, delta_import).map_err(|index| {
-                            AppendError::IndexOverflow {
-                                what: "host import call index",
-                                index: u64::from(index),
-                            }
-                        })?,
-                    );
+                    // Builtin call ids are immutable; host slots are adopted or
+                    // appended by import name.
+                    relocated.target = CallableTarget::HostImport(relocate_host_call_index(
+                        index,
+                        &import_plan.slots,
+                    )?);
                 }
             }
             callable_prototypes.push(relocated);
@@ -1708,21 +1708,147 @@ fn apply_guest_type_renames(fragment: &mut Program, plan: &GuestTypeRenamePlan) 
     fragment.guest_type_declared_names = declared_names;
 }
 
-/// Rebases one host-import call index for an appended fragment.
+/// One append's host-import merge.
+struct FragmentImportPlan {
+    /// Fragment-local import index -> merged import slot.
+    slots: Vec<u16>,
+    /// The merged import table. The parent prefix is unchanged.
+    imports: Vec<HostImport>,
+    /// Schemas aligned with `imports`; empty keeps the legacy name/arity-only
+    /// representation.
+    schemas: Vec<Option<HostImportSchema>>,
+}
+
+/// True when a fragment import can reuse an existing merged slot.
+///
+/// The reuse key is full import identity, not the name alone: a same-named
+/// import with a different arity, return type or catalog schema is a distinct
+/// binding (overload) and must keep its own slot. A parent slot without a
+/// schema is the legacy name/arity-only identity, so a fragment schema for the
+/// same name/arity/return type is stitched onto it rather than duplicated.
+fn adoptable_import(
+    existing: &HostImport,
+    existing_schema: Option<&HostImportSchema>,
+    import: &HostImport,
+    schema: Option<&HostImportSchema>,
+) -> bool {
+    existing.name == import.name
+        && existing.arity == import.arity
+        && existing.return_type == import.return_type
+        && match (existing_schema, schema) {
+            (Some(existing), Some(incoming)) => existing == incoming,
+            _ => true,
+        }
+}
+
+/// Plans the merged import table for one append.
+///
+/// Every fragment import whose identity matches an already-merged import
+/// adopts that slot, so the merged table does not grow by duplicates. Only
+/// genuinely new identities are appended after the parent prefix, and their
+/// slots stay below the builtin call-index range.
+fn plan_fragment_imports(
+    parent: &Program,
+    fragment: &Program,
+) -> Result<FragmentImportPlan, AppendError> {
+    let parent_schemas = if parent.host_import_schemas.is_empty() {
+        vec![None; parent.imports.len()]
+    } else {
+        parent.host_import_schemas.clone()
+    };
+    let fragment_schemas = if fragment.host_import_schemas.is_empty() {
+        vec![None; fragment.imports.len()]
+    } else {
+        fragment.host_import_schemas.clone()
+    };
+
+    // Name/arity/return-type -> merged slots, so adoption is a bounded lookup
+    // even for large import tables. A name with several catalog overloads
+    // records several slots and each candidate is matched on full identity.
+    type ImportKey = (String, u8, ValueType);
+    let mut identity_slots: HashMap<ImportKey, Vec<u16>> = HashMap::new();
+    for (slot, import) in parent.imports.iter().enumerate() {
+        identity_slots
+            .entry((import.name.clone(), import.arity, import.return_type))
+            .or_default()
+            .push(slot as u16);
+    }
+
+    let mut imports = parent.imports.clone();
+    let mut schemas = parent_schemas;
+    let mut slots = Vec::with_capacity(fragment.imports.len());
+    for (index, import) in fragment.imports.iter().enumerate() {
+        let fragment_schema = fragment_schemas.get(index).cloned().flatten();
+        let key = (import.name.clone(), import.arity, import.return_type);
+        let adopted = identity_slots.get(&key).and_then(|candidates| {
+            candidates.iter().copied().find(|slot| {
+                adoptable_import(
+                    &imports[*slot as usize],
+                    schemas[*slot as usize].as_ref(),
+                    import,
+                    fragment_schema.as_ref(),
+                )
+            })
+        });
+        let slot = match adopted {
+            Some(slot) => {
+                // A legacy parent identity is upgraded by the fragment's full
+                // catalog schema for the same import.
+                if schemas[slot as usize].is_none() && fragment_schema.is_some() {
+                    schemas[slot as usize] = fragment_schema;
+                }
+                slot
+            }
+            None => {
+                let slot = u16::try_from(imports.len())
+                    .map_err(|_| AppendError::ProgramTooLarge("host import count"))?;
+                imports.push(import.clone());
+                schemas.push(fragment_schema);
+                identity_slots.entry(key).or_default().push(slot);
+                slot
+            }
+        };
+        if slot >= FIRST_BUILTIN_CALL_INDEX {
+            return Err(AppendError::IndexOverflow {
+                what: "host import slot",
+                index: u64::from(slot),
+            });
+        }
+        slots.push(slot);
+    }
+
+    if schemas.iter().all(Option::is_none) {
+        // Preserve legacy "no schema table" representation exactly.
+        schemas.clear();
+    }
+    Ok(FragmentImportPlan {
+        slots,
+        imports,
+        schemas,
+    })
+}
+
+/// Rebases one fragment host call site onto its merged import slot.
 ///
 /// Builtin ids live in `0xFF8C..=0xFFFF` and are immutable; host slots are
-/// dense below that range and move by the parent's import count. A relocation
-/// that would collide with the builtin range is rejected rather than silently
-/// reinterpreting the call.
-fn relocate_host_call_index(index: u16, delta_import: u16) -> Result<u16, u16> {
+/// adopted or appended by name, so every in-range operand must name an index
+/// the fragment itself declares. A mapping onto the builtin range is rejected
+/// rather than silently reinterpreting the call.
+fn relocate_host_call_index(index: u16, import_slots: &[u16]) -> Result<u16, AppendError> {
     if index >= FIRST_BUILTIN_CALL_INDEX {
         return Ok(index);
     }
-    let relocated = u32::from(index) + u32::from(delta_import);
-    if relocated >= u32::from(FIRST_BUILTIN_CALL_INDEX) {
-        return Err(relocated as u16);
+    let slot = import_slots
+        .get(usize::from(index))
+        .copied()
+        .ok_or(AppendError::InvalidHostImport(usize::from(index)))?;
+    if slot >= FIRST_BUILTIN_CALL_INDEX {
+        return Err(AppendError::IndexOverflow {
+            what: "host import call index",
+            index: u64::from(slot),
+        });
     }
-    Ok(relocated as u16)
+    Ok(slot)
 }
 
 fn relocate_fragment_code(
@@ -1730,7 +1856,7 @@ fn relocate_fragment_code(
     delta_code: u32,
     delta_const: u32,
     delta_proto: u32,
-    delta_import: u16,
+    import_slots: &[u16],
 ) -> Result<Vec<u8>, AppendError> {
     let code = &fragment.code;
 
@@ -1788,12 +1914,7 @@ fn relocate_fragment_code(
             }
             OpCode::Call => {
                 let index = u16::from_le_bytes(operands[..2].try_into().expect("call index"));
-                let relocated = relocate_host_call_index(index, delta_import).map_err(|index| {
-                    AppendError::IndexOverflow {
-                        what: "host import call index",
-                        index: u64::from(index),
-                    }
-                })?;
+                let relocated = relocate_host_call_index(index, import_slots)?;
                 out.extend_from_slice(&relocated.to_le_bytes());
                 out.push(operands[2]);
             }
