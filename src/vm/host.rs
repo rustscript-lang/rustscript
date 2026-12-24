@@ -2146,10 +2146,16 @@ impl HostFunctionRegistry {
             ));
         }
 
+        // Resolve the whole suffix before mutating the VM. Any resolution
+        // failure (unbound import, arity/schema mismatch, capability) must
+        // leave the host table, the resolved call cache and the retained
+        // prefix untouched, so a retry after fixing the registry plans the same
+        // suffix again instead of treating the imports registered by the failed
+        // attempt as embedder growth and appending them twice.
         let mut registry_slot_to_vm_slot = prefix.registry_slot_to_vm_slot.clone();
         let mut resolved_calls = prefix.resolved_calls.clone();
-        let suffix = imports.len() - parent_len;
-        vm.host.host_functions.reserve(suffix);
+        let mut next_vm_slot = vm.host.host_functions.len();
+        let mut pending = Vec::new();
         for (import, merged) in imports[parent_len..]
             .iter()
             .zip(schemas[parent_len..].iter())
@@ -2159,16 +2165,25 @@ impl HostFunctionRegistry {
                 resolved_calls.push(vm_slot);
                 continue;
             }
-            let vm_slot = u16::try_from(vm.host.host_functions.len()).map_err(|_| {
+            let vm_slot = u16::try_from(next_vm_slot).map_err(|_| {
                 VmError::HostError("host function table exceeds its slot space".to_string())
             })?;
             let entry_schema = self
                 .entries
                 .get(usize::from(registry_slot))
                 .and_then(|entry| entry.schema.clone());
-            self.register_plan_entry(vm, registry_slot, entry_schema)?;
             registry_slot_to_vm_slot.insert(registry_slot, vm_slot);
             resolved_calls.push(vm_slot);
+            pending.push((registry_slot, entry_schema));
+            next_vm_slot += 1;
+        }
+
+        // Every suffix import resolved; registration is the only remaining
+        // step and it cannot fail per entry beyond the registry lookups the
+        // resolution above already performed.
+        vm.host.host_functions.reserve(pending.len());
+        for (registry_slot, entry_schema) in pending {
+            self.register_plan_entry(vm, registry_slot, entry_schema)?;
         }
 
         let allowed_host_function_slots = imports
