@@ -3125,3 +3125,107 @@ fn fragment_append_extension_refuses_a_changed_program_prefix() {
     );
     assert_eq!(vm.host.host_functions.len(), 2);
 }
+
+#[test]
+fn fragment_append_extension_resolves_the_whole_suffix_before_registering() {
+    // A multi-import append whose later new import is unbound must not leave a
+    // half-registered host table behind: `extend_vm_bindings` resolves the
+    // whole suffix first and only then registers. Otherwise the retry after the
+    // registry learns the import treats the slot registered by the failed
+    // attempt as embedder growth and registers the same import twice.
+    let mut registry = HostFunctionRegistry::new();
+    registry.register("frag::alpha", 0, || {
+        Box::new(ConstantIntHost(Value::Int(10)))
+    });
+    registry.register("frag::gamma", 0, || {
+        Box::new(ConstantIntHost(Value::Int(20)))
+    });
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha")],
+            None,
+        )
+    };
+    let mut vm = Vm::new(parent);
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+    assert_eq!(vm.host.host_functions.len(), 1);
+    assert_eq!(vm.host.resolved_calls, vec![0]);
+
+    // Both appended imports bind by name, so the append itself succeeds even
+    // though the registry has no `frag::delta` entry yet.
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.call(1, 0);
+    code.add();
+    code.ret();
+    let fragment = Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![int_import("frag::gamma"), int_import("frag::delta")],
+        None,
+    );
+    let budget = vm.fragment_budget();
+    let appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("partial-suffix"), &budget)
+        .expect("append");
+    assert_eq!(appended.program.imports.len(), 3);
+    let entry = vm.install_appended_program(appended).expect("install");
+
+    let error = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect_err("the unbound suffix import refuses the extension");
+    assert!(
+        matches!(error, VmError::UnboundImport(ref name) if name == "frag::delta"),
+        "the extension reports the unbound suffix import: {error}"
+    );
+    assert_eq!(
+        vm.host.host_functions.len(),
+        1,
+        "a failed suffix resolution must not register the earlier new import"
+    );
+    assert_eq!(
+        vm.host.host_function_schemas.len(),
+        1,
+        "the installed schema table stays exactly the bound prefix"
+    );
+    assert_eq!(
+        vm.host.resolved_calls,
+        vec![0],
+        "the bound prefix keeps its call cache"
+    );
+    assert!(
+        vm.host.resolved_calls_dirty,
+        "the suffix is still unresolved, so the next call must retry it"
+    );
+
+    // The retry after the registry binding learns the import plans the same
+    // suffix once: no slot registered by the failed attempt survives.
+    vm.host
+        .bound_registry
+        .as_mut()
+        .expect("binding retained its registry")
+        .register("frag::delta", 0, || {
+            Box::new(ConstantIntHost(Value::Int(30)))
+        });
+    let value = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect("the retry binds the whole suffix");
+    assert_eq!(value, Value::Int(50), "gamma (20) + delta (30)");
+    assert_eq!(
+        vm.host.host_functions.len(),
+        3,
+        "alpha + gamma + delta, with no duplicated suffix slot"
+    );
+    assert_eq!(
+        vm.host.resolved_calls,
+        vec![0, 1, 2],
+        "the retry resolves gamma and delta to fresh, adjacent slots"
+    );
+    assert!(!vm.host.resolved_calls_dirty);
+}
