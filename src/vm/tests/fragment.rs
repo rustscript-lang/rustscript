@@ -20,17 +20,21 @@ fn halted_vm(source: &str) -> Vm {
 }
 
 fn catalog() -> std::sync::Arc<crate::HostApiCatalog> {
+    catalog_with(&[])
+}
+
+/// The base catalog plus `extra` functions. Adding functions models an
+/// eval-extended catalog: shared functions keep their structural identity but
+/// the catalog-wide fingerprint changes.
+fn catalog_with(extra: &[&str]) -> std::sync::Arc<crate::HostApiCatalog> {
     let mut builder = crate::HostApiBuilder::new();
-    builder.function(crate::HostFunctionSchema::with_return(
-        "frag::alpha",
-        Vec::new(),
-        crate::HostTypeSchema::Int,
-    ));
-    builder.function(crate::HostFunctionSchema::with_return(
-        "frag::beta",
-        Vec::new(),
-        crate::HostTypeSchema::Int,
-    ));
+    for name in ["frag::alpha", "frag::beta"].iter().chain(extra) {
+        builder.function(crate::HostFunctionSchema::with_return(
+            *name,
+            Vec::new(),
+            crate::HostTypeSchema::Int,
+        ));
+    }
     std::sync::Arc::new(builder.build().expect("catalog"))
 }
 
@@ -2992,6 +2996,337 @@ fn fragment_append_upgrades_legacy_import_and_grows_table_in_one_bind() {
         .expect("the second extension plans only its own suffix");
     assert_eq!(value, Value::Int(30));
     assert_eq!(vm.host.host_functions.len(), 3);
+}
+
+#[test]
+fn fragment_append_adopts_import_across_catalog_fingerprint_change() {
+    // A fragment compiled against an eval-extended catalog carries an
+    // unchanged import structure with a different catalog-wide fingerprint.
+    // Comparing full schemas (fingerprint included) appended a duplicate slot;
+    // the merge adopts the parent slot on structural identity instead.
+    let base = catalog();
+    let extended = catalog_with(&["frag::eval_probe"]);
+    assert_ne!(
+        base.fingerprint(),
+        extended.fingerprint(),
+        "the eval extension changes the catalog fingerprint"
+    );
+    let alpha_base = crate::catalog_import_schemas(&base, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+    let alpha_extended = crate::catalog_import_schemas(&extended, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+    assert_ne!(
+        alpha_base, alpha_extended,
+        "the fingerprint is part of full schema equality"
+    );
+    assert!(
+        alpha_base.structurally_eq(&alpha_extended),
+        "the import structure is unchanged"
+    );
+
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.ret();
+        import_program(
+            code.finish(),
+            Vec::new(),
+            "frag::alpha",
+            Some(alpha_base.clone()),
+        )
+    };
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        import_program(
+            code.finish(),
+            Vec::new(),
+            "frag::alpha",
+            Some(alpha_extended),
+        )
+    };
+    let appended = parent
+        .append_fragment(
+            fragment,
+            0,
+            Some("fingerprint-adoption"),
+            &FragmentBudget::default(),
+        )
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(
+        merged.imports.len(),
+        1,
+        "the eval-extended fragment adopts the parent slot instead of duplicating it"
+    );
+    assert_eq!(
+        merged.host_import_schemas(),
+        &[Some(alpha_base)],
+        "the adopted slot keeps the parent's bound identity, not the fragment's fingerprint"
+    );
+    let ops = decoded_operands(merged, appended.entry.code.clone());
+    assert_eq!(ops[0].1[0], 0, "the Call targets the adopted slot");
+}
+
+#[test]
+fn fragment_append_adopts_across_fingerprint_and_binds_the_parent_registry() {
+    // Measured blocker: the parent was compiled and bound against the base
+    // catalog, the fragment against the eval-extended catalog. The duplicate
+    // slot it used to append could not resolve through `catalog_by_schema`
+    // (fingerprint mismatch) and the run failed `UnboundImport`.
+    let base = catalog();
+    let extended = catalog_with(&["frag::eval_probe"]);
+    let alpha_base = crate::catalog_import_schemas(&base, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+    let alpha_extended = crate::catalog_import_schemas(&extended, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        import_program(
+            code.finish(),
+            Vec::new(),
+            "frag::alpha",
+            Some(alpha_base.clone()),
+        )
+    };
+    let mut registry = HostFunctionRegistry::new();
+    registry
+        .register_catalog(alpha_base, || Box::new(ConstantIntHost(Value::Int(11))))
+        .expect("catalog registration");
+    let mut vm = Vm::new(parent);
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+    assert_eq!(vm.run().expect("parent run"), VmStatus::Halted);
+    assert_eq!(vm.stack(), &[Value::Int(11)]);
+
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        import_program(
+            code.finish(),
+            Vec::new(),
+            "frag::alpha",
+            Some(alpha_extended),
+        )
+    };
+    let budget = vm.fragment_budget();
+    let appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("fingerprint-adoption"), &budget)
+        .expect("append");
+    assert_eq!(appended.program.imports.len(), 1, "no duplicate import");
+    let entry = vm
+        .install_appended_program(appended)
+        .expect("the retained parent registry binds the adopted slot");
+    let value = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect("the adopted slot resolves against the parent catalog");
+    assert_eq!(value, Value::Int(11));
+    assert_eq!(
+        vm.host.host_functions.len(),
+        1,
+        "adoption never registers a duplicate host slot"
+    );
+}
+
+#[test]
+fn fragment_append_does_not_adopt_a_different_parameter_schema() {
+    // Structural identity still discriminates: same name, arity and return
+    // type but a different parameter value type keeps its own slot.
+    let shape_catalog = |param: crate::HostTypeSchema| {
+        let mut builder = crate::HostApiBuilder::new();
+        builder.function(crate::HostFunctionSchema::with_return(
+            "frag::shape",
+            vec![crate::HostParamSchema::value("x", param)],
+            crate::HostTypeSchema::Int,
+        ));
+        std::sync::Arc::new(builder.build().expect("shape catalog"))
+    };
+    let int_schema =
+        crate::catalog_import_schemas(&shape_catalog(crate::HostTypeSchema::Int), "frag::shape")
+            .into_iter()
+            .next()
+            .expect("int schema");
+    let string_schema =
+        crate::catalog_import_schemas(&shape_catalog(crate::HostTypeSchema::String), "frag::shape")
+            .into_iter()
+            .next()
+            .expect("string schema");
+    assert!(
+        !int_schema.structurally_eq(&string_schema),
+        "a different parameter value type is a different identity"
+    );
+
+    let import = || HostImport {
+        name: "frag::shape".to_owned(),
+        arity: 1,
+        return_type: ValueType::Int,
+    };
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.ret();
+        Program::with_imports_and_debug(Vec::new(), code.finish(), vec![import()], None)
+            .with_optional_host_import_schemas(vec![Some(int_schema.clone())])
+    };
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.ldc(0);
+        code.call(0, 1);
+        code.ret();
+        Program::with_imports_and_debug(vec![Value::Int(1)], code.finish(), vec![import()], None)
+            .with_optional_host_import_schemas(vec![Some(string_schema.clone())])
+    };
+    let appended = parent
+        .append_fragment(
+            fragment,
+            0,
+            Some("shape-mismatch"),
+            &FragmentBudget::default(),
+        )
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(
+        merged.imports.len(),
+        2,
+        "a different parameter schema is never adopted"
+    );
+    assert_eq!(
+        merged.host_import_schemas()[1],
+        Some(string_schema.clone()),
+        "the appended slot keeps the fragment's identity"
+    );
+    let ops = decoded_operands(merged, appended.entry.code.clone());
+    assert_eq!(ops[1].1[0], 1, "the Call targets the appended slot");
+
+    // With both typed candidates present, the fragment's own schema still
+    // adopts exactly the matching overload.
+    let parent_both = {
+        let mut code = BytecodeBuilder::new();
+        code.ret();
+        Program::with_imports_and_debug(Vec::new(), code.finish(), vec![import(), import()], None)
+            .with_optional_host_import_schemas(vec![
+                Some(int_schema.clone()),
+                Some(string_schema.clone()),
+            ])
+    };
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.ldc(0);
+        code.call(0, 1);
+        code.ret();
+        Program::with_imports_and_debug(vec![Value::Int(1)], code.finish(), vec![import()], None)
+            .with_optional_host_import_schemas(vec![Some(int_schema)])
+    };
+    let appended = parent_both
+        .append_fragment(
+            fragment,
+            0,
+            Some("shape-overload"),
+            &FragmentBudget::default(),
+        )
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(merged.imports.len(), 2, "no slot is appended");
+    let ops = decoded_operands(merged, appended.entry.code.clone());
+    assert_eq!(ops[1].1[0], 0, "the Call adopts the matching int slot");
+}
+
+#[test]
+fn fragment_append_still_appends_a_genuinely_new_import_and_fails_unbound() {
+    // Fingerprint-insensitive adoption must not absorb a real new import: it
+    // still appends its own slot, and binding it against a registry that only
+    // knows the base catalog still fails closed `UnboundImport`.
+    let base = catalog();
+    let extended = catalog_with(&["frag::eval_probe"]);
+    let alpha_base = crate::catalog_import_schemas(&base, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+    let alpha_extended = crate::catalog_import_schemas(&extended, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+    let probe_schema = crate::catalog_import_schemas(&extended, "frag::eval_probe")
+        .into_iter()
+        .next()
+        .expect("probe schema");
+
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        import_program(
+            code.finish(),
+            Vec::new(),
+            "frag::alpha",
+            Some(alpha_base.clone()),
+        )
+    };
+    let mut registry = HostFunctionRegistry::new();
+    registry
+        .register_catalog(alpha_base, || Box::new(ConstantIntHost(Value::Int(20))))
+        .expect("catalog registration");
+    let mut vm = Vm::new(parent);
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.call(1, 0);
+        code.add();
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha"), int_import("frag::eval_probe")],
+            None,
+        )
+        .with_optional_host_import_schemas(vec![Some(alpha_extended), Some(probe_schema.clone())])
+    };
+    let budget = vm.fragment_budget();
+    let appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("new-import"), &budget)
+        .expect("append");
+    assert_eq!(
+        appended.program.imports.len(),
+        2,
+        "the eval probe is genuinely new and still appends"
+    );
+    assert_eq!(
+        appended.program.imports[0],
+        int_import("frag::alpha"),
+        "the shared import adopted the parent slot"
+    );
+    assert_eq!(
+        appended.program.host_import_schemas()[1],
+        Some(probe_schema),
+        "the appended slot carries the fragment's full identity"
+    );
+    let entry = vm.install_appended_program(appended).expect("install");
+    let error = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect_err("the base registry cannot bind the eval-only import");
+    assert!(
+        matches!(error, VmError::UnboundImport(ref name) if name == "frag::eval_probe"),
+        "the new import fails closed as unbound: {error}"
+    );
+    assert_eq!(
+        vm.host.host_functions.len(),
+        1,
+        "a failed suffix resolution must not partially register the prefix"
+    );
 }
 
 #[test]

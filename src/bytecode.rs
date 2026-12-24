@@ -1165,8 +1165,9 @@ impl Program {
         apply_guest_type_renames(&mut fragment, &rename_plan);
 
         // Import adoption. A fragment import that names an existing merged
-        // import (same name, arity, return type and catalog identity) reuses
-        // that slot; only genuinely new names extend the table. This must run
+        // import (same name, arity, return type and parameter shape, ignoring
+        // the catalog-wide fingerprint) reuses that slot; only genuinely new
+        // names extend the table. This must run
         // against the post-rename fragment, and before any relocation reads an
         // import index.
         let import_plan = plan_fragment_imports(self, &fragment)?;
@@ -1732,11 +1733,15 @@ struct FragmentImportPlan {
 /// True when a fragment import is compatible with an existing merged slot
 /// under schema-aware adoption rules.
 ///
-/// The reuse key is full import identity, not the name alone: a same-named
-/// import with a different arity, return type or catalog schema is a distinct
-/// binding (overload) and is never compatible. A missing side is compatible
-/// with a typed one — a legacy fragment import may reuse a typed parent slot,
-/// and a fragment schema may upgrade a legacy parent slot.
+/// The reuse key is the import's structural identity, not the name alone: a
+/// same-named import with a different arity, return type or parameter
+/// value-type/passing shape is a distinct binding (overload) and is never
+/// compatible. The catalog-wide fingerprint is deliberately excluded — it
+/// identifies the whole catalog, so a fragment compiled against an
+/// eval-extended catalog would otherwise carry an unmatchable fingerprint for
+/// an unchanged import and append a duplicate slot. A missing side is
+/// compatible with a typed one — a legacy fragment import may reuse a typed
+/// parent slot, and a fragment schema may upgrade a legacy parent slot.
 ///
 /// Compatibility alone is not adoption: the caller counts compatible
 /// candidates and adopts only when there is exactly one. A missing side
@@ -1752,7 +1757,7 @@ fn adoptable_import(
         && existing.arity == import.arity
         && existing.return_type == import.return_type
         && match (existing_schema, schema) {
-            (Some(existing), Some(incoming)) => existing == incoming,
+            (Some(existing), Some(incoming)) => existing.structurally_eq(incoming),
             _ => true,
         }
 }
