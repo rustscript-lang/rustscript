@@ -1082,6 +1082,27 @@ pub struct HostBindingPlan {
     registry_generation: u64,
 }
 
+/// The import-table prefix one registry already bound positionally on a VM.
+///
+/// Retained by [`Vm`] so an append can register only its appended suffix: the
+/// bound slots keep the functions they were bound to — including a legacy
+/// name/arity-only binding whose program-side schema an append later upgrades —
+/// instead of being re-planned against the registry as a different identity.
+/// `resolved_calls[j]` is the VM slot prefix import `j` resolves to, and
+/// `registry_slot_to_vm_slot` maps the registry entries those slots were
+/// registered from, so a suffix import the registry already holds reuses its VM
+/// slot instead of duplicating it. `installed_schemas` is the host table's
+/// schema vector as this prefix was recorded; embedder registrations that
+/// append after it are preserved and new imports register beyond them.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundImportPrefix {
+    pub(crate) imports: Vec<HostImport>,
+    pub(crate) schemas: Vec<Option<HostImportSchema>>,
+    pub(crate) resolved_calls: Vec<u16>,
+    pub(crate) registry_slot_to_vm_slot: HashMap<u16, u16>,
+    pub(crate) installed_schemas: Vec<Option<HostImportSchema>>,
+}
+
 #[derive(Clone)]
 pub struct HostFunctionRegistry {
     entries: Arc<Vec<RegistryEntry>>,
@@ -1752,9 +1773,21 @@ impl HostFunctionRegistry {
             &vm.program.host_import_schemas,
         )?;
         self.bind_vm_with_plan(vm, &plan)?;
-        // Retain the registry snapshot so an append that adds imports after
-        // this binding can register only the new suffix.
+        // Retain the registry snapshot and its import prefix so an append that
+        // adds imports after this binding can register only the new suffix.
         vm.host.bound_registry = Some(self.clone());
+        vm.host.bound_import_prefix = Some(BoundImportPrefix {
+            imports: plan.import_signature.clone(),
+            schemas: plan.import_schemas.clone(),
+            resolved_calls: plan.resolved_calls.clone(),
+            registry_slot_to_vm_slot: plan
+                .registry_slots
+                .iter()
+                .enumerate()
+                .map(|(vm_slot, registry_slot)| (*registry_slot, vm_slot as u16))
+                .collect(),
+            installed_schemas: plan.registry_schemas.clone(),
+        });
         if let Some(composition) = self.standard_composition.as_ref() {
             vm.host.standard_composition = Some(Arc::clone(composition));
         }
@@ -1800,6 +1833,77 @@ impl HostFunctionRegistry {
             && self.registry_generation.load(Ordering::Relaxed) == plan.registry_generation
     }
 
+    /// Resolves one import's registry entry under its full (or legacy) identity.
+    ///
+    /// A full catalog schema resolves through `catalog_by_schema` only. A
+    /// schema-less import resolves by name, which is only unambiguous when the
+    /// registry holds no catalog overload of the same name and arity; otherwise
+    /// the call site must carry the full identity.
+    fn resolve_import_registry_slot(
+        &self,
+        import: &HostImport,
+        import_schema: Option<&HostImportSchema>,
+    ) -> VmResult<u16> {
+        let registry_slot = if let Some(schema) = import_schema {
+            if schema.name != import.name || schema.arity() != usize::from(import.arity) {
+                return Err(VmError::HostError(format!(
+                    "host import '{}' does not match its full catalog schema",
+                    import.name
+                )));
+            }
+            self.catalog_by_schema
+                .get(schema)
+                .copied()
+                .ok_or_else(|| VmError::UnboundImport(import.name.clone()))?
+        } else {
+            let catalog_candidates = self
+                .catalog_by_schema
+                .keys()
+                .filter(|schema| {
+                    schema.name == import.name && schema.arity() == usize::from(import.arity)
+                })
+                .count();
+            if catalog_candidates > 0 {
+                return Err(VmError::HostError(format!(
+                    "host import '{}' has {} catalog overloads; full schema and fingerprint are required",
+                    import.name, catalog_candidates
+                )));
+            }
+            self.by_name
+                .get(&import.name)
+                .copied()
+                .ok_or_else(|| VmError::UnboundImport(import.name.clone()))?
+        };
+        let entry = self
+            .entries
+            .get(registry_slot as usize)
+            .ok_or(VmError::InvalidCall(registry_slot))?;
+        if !self.allow_default_host_capabilities
+            && !self.capability_profile.allows_host_import(&import.name)
+        {
+            return Err(VmError::HostError(format!(
+                "capability profile does not allow host import '{}'",
+                import.name
+            )));
+        }
+        if entry.arity != import.arity {
+            return Err(VmError::InvalidCallArity {
+                import: import.name.clone(),
+                expected: entry.arity,
+                got: import.arity,
+            });
+        }
+        if let Some(schema) = import_schema
+            && entry.schema.as_ref() != Some(schema)
+        {
+            return Err(VmError::HostError(format!(
+                "host registry schema for '{}' does not match the full call-site identity",
+                import.name
+            )));
+        }
+        Ok(registry_slot)
+    }
+
     fn plan_for_imports(
         &self,
         imports: &[HostImport],
@@ -1822,64 +1926,8 @@ impl HostFunctionRegistry {
         let mut resolved_calls = Vec::with_capacity(imports.len());
 
         for (import, import_schema) in imports.iter().zip(import_schemas.iter()) {
-            let registry_slot = if let Some(schema) = import_schema {
-                if schema.name != import.name || schema.arity() != usize::from(import.arity) {
-                    return Err(VmError::HostError(format!(
-                        "host import '{}' does not match its full catalog schema",
-                        import.name
-                    )));
-                }
-                self.catalog_by_schema
-                    .get(schema)
-                    .copied()
-                    .ok_or_else(|| VmError::UnboundImport(import.name.clone()))?
-            } else {
-                let catalog_candidates = self
-                    .catalog_by_schema
-                    .keys()
-                    .filter(|schema| {
-                        schema.name == import.name && schema.arity() == usize::from(import.arity)
-                    })
-                    .count();
-                if catalog_candidates > 0 {
-                    return Err(VmError::HostError(format!(
-                        "host import '{}' has {} catalog overloads; full schema and fingerprint are required",
-                        import.name, catalog_candidates
-                    )));
-                }
-                self.by_name
-                    .get(&import.name)
-                    .copied()
-                    .ok_or_else(|| VmError::UnboundImport(import.name.clone()))?
-            };
-            let entry = self
-                .entries
-                .get(registry_slot as usize)
-                .ok_or(VmError::InvalidCall(registry_slot))?;
-            if !self.allow_default_host_capabilities
-                && !self.capability_profile.allows_host_import(&import.name)
-            {
-                return Err(VmError::HostError(format!(
-                    "capability profile does not allow host import '{}'",
-                    import.name
-                )));
-            }
-            if entry.arity != import.arity {
-                return Err(VmError::InvalidCallArity {
-                    import: import.name.clone(),
-                    expected: entry.arity,
-                    got: import.arity,
-                });
-            }
-            if let Some(schema) = import_schema
-                && entry.schema.as_ref() != Some(schema)
-            {
-                return Err(VmError::HostError(format!(
-                    "host registry schema for '{}' does not match the full call-site identity",
-                    import.name
-                )));
-            }
-
+            let registry_slot =
+                self.resolve_import_registry_slot(import, import_schema.as_ref())?;
             let vm_slot = if let Some(&existing) = registry_slot_to_vm_slot.get(&registry_slot) {
                 existing
             } else {
@@ -2047,36 +2095,104 @@ impl HostFunctionRegistry {
     /// Binds imports that an append added after this registry already bound
     /// `vm` positionally.
     ///
-    /// The retained registry re-plans the merged import table: an appended
-    /// import the registry knows is registered in the next free slot, and
-    /// `resolved_calls` is rebuilt from the plan, so adopted (deduped) and
-    /// appended slots both resolve. The positional table must still be exactly
-    /// this registry's plan prefix — a table bound some other way keeps a
-    /// different `bound_registry` or none, and is refused rather than having
-    /// live imports silently rebound.
+    /// Only the appended suffix is planned: the already-bound prefix keeps the
+    /// registry entries and resolved slots it was bound to. That matters because
+    /// an append can simultaneously upgrade a legacy import's program-side
+    /// schema and append new imports; re-planning the whole table would re-resolve
+    /// the upgraded slot through `catalog_by_schema` only, which a registry that
+    /// bound it by name cannot satisfy (`plan_for_imports` refuses a schema-less
+    /// bind when any catalog overload exists), turning an already-bound import
+    /// into `UnboundImport`.
+    ///
+    /// The installed host table may have grown past the prefix (a host handler
+    /// or embedder registering directly), but the prefix's own slots must still
+    /// hold exactly what this registry bound: same program prefix imports, no
+    /// bound schema identity changed by an append (only the legacy missing side
+    /// may be strengthened), and the recorded installed prefix schemas
+    /// unchanged. New imports register strictly after the current table, so no
+    /// live slot is ever rebound.
     pub(super) fn extend_vm_bindings(&self, vm: &mut Vm) -> VmResult<()> {
-        let plan = self.prepare_shared_plan_with_schemas(
-            &vm.program.imports,
-            &vm.program.host_import_schemas,
-        )?;
-        let bound = vm.host.host_functions.len();
-        if plan.registry_slots.len() < bound {
+        let prefix = vm.host.bound_import_prefix.clone().ok_or_else(|| {
+            VmError::HostError(
+                "host binding extension has no recorded bound import prefix".to_string(),
+            )
+        })?;
+        let imports = vm.program.imports.clone();
+        let schemas = normalize_import_schemas(&imports, &vm.program.host_import_schemas)?;
+        let parent_len = prefix.imports.len();
+        if imports.len() < parent_len || imports[..parent_len] != prefix.imports[..] {
             return Err(VmError::HostError(
-                "host binding extension does not cover the bound host table".to_string(),
+                "host binding extension no longer matches the bound host import prefix".to_string(),
             ));
         }
-        vm.host
-            .host_functions
-            .reserve(plan.registry_slots.len() - bound);
-        for (offset, &registry_slot) in plan.registry_slots.iter().enumerate().skip(bound) {
-            let schema = plan.registry_schemas.get(offset).cloned().flatten();
-            self.register_plan_entry(vm, registry_slot, schema)?;
+        // A bound schema identity may only be strengthened from the legacy
+        // missing side; anything else means the prefix was re-derived.
+        for (bound, merged) in prefix.schemas.iter().zip(schemas.iter()) {
+            if let Some(bound_schema) = bound
+                && merged.as_ref() != Some(bound_schema)
+            {
+                return Err(VmError::HostError(format!(
+                    "host binding extension changes the full identity of the bound import '{}'",
+                    bound_schema.name
+                )));
+            }
         }
-        vm.host.allowed_builtin_calls = plan.allowed_builtin_calls.clone();
-        vm.host.allow_default_builtin_capabilities = plan.allow_default_builtin_capabilities;
-        vm.host.allowed_host_function_slots = plan.allowed_host_function_slots.clone();
-        vm.host.allow_default_host_capabilities = plan.allow_default_host_capabilities;
-        vm.install_resolved_calls(plan.resolved_calls.clone())?;
+        let installed = prefix.installed_schemas.len();
+        if vm.host.host_functions.len() < installed
+            || vm.host.host_function_schemas[..installed] != prefix.installed_schemas[..]
+        {
+            return Err(VmError::HostError(
+                "host binding extension does not match the installed host table prefix".to_string(),
+            ));
+        }
+
+        let mut registry_slot_to_vm_slot = prefix.registry_slot_to_vm_slot.clone();
+        let mut resolved_calls = prefix.resolved_calls.clone();
+        let suffix = imports.len() - parent_len;
+        vm.host.host_functions.reserve(suffix);
+        for (import, merged) in imports[parent_len..]
+            .iter()
+            .zip(schemas[parent_len..].iter())
+        {
+            let registry_slot = self.resolve_import_registry_slot(import, merged.as_ref())?;
+            if let Some(&vm_slot) = registry_slot_to_vm_slot.get(&registry_slot) {
+                resolved_calls.push(vm_slot);
+                continue;
+            }
+            let vm_slot = u16::try_from(vm.host.host_functions.len()).map_err(|_| {
+                VmError::HostError("host function table exceeds its slot space".to_string())
+            })?;
+            let entry_schema = self
+                .entries
+                .get(usize::from(registry_slot))
+                .and_then(|entry| entry.schema.clone());
+            self.register_plan_entry(vm, registry_slot, entry_schema)?;
+            registry_slot_to_vm_slot.insert(registry_slot, vm_slot);
+            resolved_calls.push(vm_slot);
+        }
+
+        let allowed_host_function_slots = imports
+            .iter()
+            .zip(resolved_calls.iter().copied())
+            .filter_map(|(import, vm_slot)| {
+                self.capability_profile
+                    .allows_host_import(&import.name)
+                    .then_some(vm_slot)
+            })
+            .collect::<Vec<_>>();
+        vm.host.allowed_builtin_calls = self.allowed_builtin_calls.as_ref().clone();
+        vm.host.allow_default_builtin_capabilities = self.allow_default_builtin_capabilities;
+        vm.host.allowed_host_function_slots = allowed_host_function_slots;
+        vm.host.allow_default_host_capabilities = self.allow_default_host_capabilities;
+        vm.install_resolved_calls(resolved_calls.clone())?;
+        // Advance the retained prefix so a later append composes with this one.
+        vm.host.bound_import_prefix = Some(BoundImportPrefix {
+            imports,
+            schemas,
+            resolved_calls,
+            registry_slot_to_vm_slot,
+            installed_schemas: vm.host.host_function_schemas.clone(),
+        });
         Ok(())
     }
 }
@@ -4894,13 +5010,10 @@ impl Vm {
         }
 
         let use_legacy_order = self.host.host_function_symbols.is_empty();
-        if use_legacy_order
-            && self.program.imports.len() > self.host.host_functions.len()
-            && let Some(registry) = self.host.bound_registry.clone()
-        {
-            // A plan-bound table is positional and append-only. Imports an
-            // append added after that binding are registered from the retained
-            // registry in the next free slots instead of refusing the call.
+        if use_legacy_order && let Some(registry) = self.host.bound_registry.clone() {
+            // A plan-bound table is positional and append-only. The retained
+            // registry extends the prefix it bound with whatever this append
+            // added, and refuses a table that is no longer exactly that prefix.
             return registry.extend_vm_bindings(self);
         }
         let mut resolved = Vec::with_capacity(self.program.imports.len());
