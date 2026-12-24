@@ -629,6 +629,161 @@ pub struct RetCleanupPlan {
     pub locals: Vec<RetCleanupLocal>,
 }
 
+/// One appended fragment addressable as a synthetic zero-arity script entry.
+///
+/// The entry record is immutable program metadata: it is appended by
+/// [`Program::append_fragment`] and never serialized. All ids and ips in this
+/// record are already expressed in the *merged* program's id space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FragmentEntry {
+    /// Prototype id of the synthetic zero-arity entry callable.
+    pub prototype_id: u32,
+    /// Prototype-id range owned by this fragment's own callables. The synthetic
+    /// entry prototype sits immediately after this range and is excluded.
+    pub prototypes: std::ops::Range<u32>,
+    /// Constant-id range owned by this fragment.
+    pub constants: std::ops::Range<u32>,
+    /// Code range of the fragment's root statement list.
+    pub code: std::ops::Range<u32>,
+    /// Frame local count the entry must be called with.
+    pub local_count: usize,
+    /// Root callable bindings owned by this entry (ids already relocated).
+    pub root_callable_bindings: Vec<RootCallableBinding>,
+    /// Fragment debug line table, shifts already applied to line offsets.
+    pub debug: Option<crate::debug_info::DebugInfo>,
+    /// `Some(name)` when the caller labelled the fragment (diagnostics only).
+    pub label: Option<Box<str>>,
+}
+
+/// Result of a successful [`Program::append_fragment`] merge.
+#[derive(Clone, Debug)]
+pub struct AppendedProgram {
+    pub program: Program,
+    pub entry: FragmentEntry,
+}
+
+/// Per-VM growth budget for appended fragments. Checked by
+/// [`Program::append_fragment`] against the sums of the records already
+/// present on the program, so repeated appends cannot grow without bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FragmentBudget {
+    pub max_entries: usize,
+    pub max_appended_code_bytes: usize,
+    pub max_appended_prototypes: usize,
+    pub max_appended_constants: usize,
+}
+
+impl Default for FragmentBudget {
+    fn default() -> Self {
+        Self {
+            max_entries: 256,
+            max_appended_code_bytes: 1024 * 1024,
+            max_appended_prototypes: 4096,
+            max_appended_constants: 65536,
+        }
+    }
+}
+
+/// Append-time failures. Deliberately independent of `VmError` so the merge
+/// stays usable by artifact-layer users (`pd-vm-nostd`, `vmbc`) that never
+/// construct a VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppendError {
+    /// A relocated index would exceed its operand width.
+    IndexOverflow { what: &'static str, index: u64 },
+    /// An integer id or ip would overflow the program's operand space.
+    ProgramTooLarge(&'static str),
+    /// The fragment contains an opcode this ISA does not define.
+    InvalidOpcode(u8),
+    /// The fragment's code ends inside an instruction operand.
+    TruncatedCode,
+    /// A fragment-local jump leaves the fragment's code or does not land on an
+    /// instruction boundary.
+    InvalidJumpTarget { target: u32 },
+    /// A `CallScript`/host-callable target is outside the fragment's own id
+    /// space.
+    InvalidCallablePrototype(u32),
+    /// A `Call` operand or host-callable target names a fragment import index
+    /// the fragment's own import table does not declare.
+    InvalidHostImport(usize),
+    /// A fragment import matches more than one already-merged import identity
+    /// under schema-aware adoption rules. A missing side is only adoptable when
+    /// the candidate set is unambiguous; the merge never picks the first match
+    /// because that would relocate the fragment's call onto an arbitrary
+    /// overload.
+    AmbiguousHostImport { name: Box<str>, candidates: usize },
+    /// Two fragments (or a fragment and the parent) declare one struct name
+    /// with different shapes. Merging is fail-closed, never "last wins". The
+    /// name is the declared type when provenance exists, otherwise the
+    /// internal key.
+    NamedStructConflict(Box<str>),
+    /// A program's declared-name provenance disagrees with its guest decl
+    /// table (an entry with no matching declaration). This is a compiler bug,
+    /// never a silent fallback.
+    NamedStructProvenance(Box<str>),
+    /// An entry or appended prototype frame exceeds per-frame local limits.
+    FrameLocalLimit { requested: usize, limit: usize },
+    /// A caller-configured append budget was exceeded.
+    BudgetExceeded {
+        what: &'static str,
+        requested: usize,
+        limit: usize,
+    },
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppendError::IndexOverflow { what, index } => {
+                write!(f, "relocated {what} index {index} overflows its operand")
+            }
+            AppendError::ProgramTooLarge(what) => write!(f, "program id space exhausted: {what}"),
+            AppendError::InvalidOpcode(opcode) => {
+                write!(f, "fragment contains invalid opcode 0x{opcode:02X}")
+            }
+            AppendError::TruncatedCode => write!(f, "fragment code ends inside an instruction"),
+            AppendError::InvalidJumpTarget { target } => {
+                write!(f, "fragment jump target {target} is invalid")
+            }
+            AppendError::InvalidCallablePrototype(id) => {
+                write!(f, "fragment call targets unknown prototype {id}")
+            }
+            AppendError::InvalidHostImport(index) => {
+                write!(f, "fragment call targets unknown host import {index}")
+            }
+            AppendError::AmbiguousHostImport { name, candidates } => write!(
+                f,
+                "fragment host import '{name}' matches {candidates} merged import identities; a full catalog schema is required to adopt an overloaded import"
+            ),
+            AppendError::NamedStructConflict(name) => {
+                write!(f, "conflicting named struct declaration '{name}'")
+            }
+            AppendError::NamedStructProvenance(name) => {
+                write!(
+                    f,
+                    "guest type provenance names '{name}', which has no declaration"
+                )
+            }
+            AppendError::FrameLocalLimit { requested, limit } => {
+                write!(f, "frame local count {requested} exceeds limit {limit}")
+            }
+            AppendError::BudgetExceeded {
+                what,
+                requested,
+                limit,
+            } => write!(
+                f,
+                "fragment budget exceeded for {what}: requested {requested}, limit {limit}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AppendError {}
+
+/// Builtin call ids occupy `0xFF8C..=0xFFFF`; host-import slots live below.
+const FIRST_BUILTIN_CALL_INDEX: u16 = 0xFF8C;
+
 /// Hard upper bound for a single interpreter frame's local slots.
 ///
 /// This is deliberately below the wire-format count ceiling: metadata may be
@@ -656,6 +811,19 @@ pub struct Program {
     /// at runtime. Host catalog bodies stay on the bound registry table and
     /// win on name lookup; missing names still fail closed.
     pub(crate) named_struct_decls: HashMap<String, StructDecl>,
+    /// Declaration-side source spelling for every key in
+    /// [`Self::named_struct_decls`], keyed by that internal name.
+    ///
+    /// Retained from the compiler's guest-type remap so that
+    /// [`Self::append_fragment`] can key the merge on the declared type rather
+    /// than on a compile-local rank id. Populated whether or not the declaring
+    /// compile had a parser semantic index (synthetic/lowered realm kernels
+    /// included) and whether or not the declaration has a parser span. Empty
+    /// for VMBC-decoded, hand-built, and plugin programs, which keeps their
+    /// merge behavior on the legacy key-only rule. Crate-visible for the same
+    /// reason as `host_import_schemas`; behavior is exposed through
+    /// [`Self::guest_type_declared_names`].
+    pub(crate) guest_type_declared_names: HashMap<String, String>,
     pub debug: Option<crate::debug_info::DebugInfo>,
     pub type_map: Option<TypeMap>,
     pub script_functions: Vec<ScriptFunction>,
@@ -666,6 +834,10 @@ pub struct Program {
     /// Err-path `Ret` sites and the owned locals to close before frame drain.
     /// Empty for programs that do not use `?`.
     pub(crate) ret_cleanups: Vec<RetCleanupPlan>,
+    /// Append records for synthetic fragment entries, in append order. Empty
+    /// for every program that never merged a fragment. Not serialized: the
+    /// merged id space is in-process only.
+    fragment_entries: Vec<FragmentEntry>,
     #[allow(dead_code)]
     decoded_instruction_data_cache: Arc<OnceLock<Arc<DecodedInstructionData>>>,
     operand_type_hints_cache: Arc<OnceLock<Option<Arc<[u8]>>>>,
@@ -681,6 +853,7 @@ impl Program {
             imports: Vec::new(),
             host_import_schemas: Vec::new(),
             named_struct_decls: HashMap::new(),
+            guest_type_declared_names: HashMap::new(),
             debug: None,
             type_map: None,
             script_functions: Vec::new(),
@@ -689,6 +862,7 @@ impl Program {
             root_callable_bindings: Vec::new(),
             exported_callables: Vec::new(),
             ret_cleanups: Vec::new(),
+            fragment_entries: Vec::new(),
             decoded_instruction_data_cache: Arc::new(OnceLock::new()),
             operand_type_hints_cache: Arc::new(OnceLock::new()),
         }
@@ -707,6 +881,7 @@ impl Program {
             imports: Vec::new(),
             host_import_schemas: Vec::new(),
             named_struct_decls: HashMap::new(),
+            guest_type_declared_names: HashMap::new(),
             debug,
             type_map: None,
             script_functions: Vec::new(),
@@ -715,6 +890,7 @@ impl Program {
             root_callable_bindings: Vec::new(),
             exported_callables: Vec::new(),
             ret_cleanups: Vec::new(),
+            fragment_entries: Vec::new(),
             decoded_instruction_data_cache: Arc::new(OnceLock::new()),
             operand_type_hints_cache: Arc::new(OnceLock::new()),
         }
@@ -734,6 +910,7 @@ impl Program {
             imports,
             host_import_schemas: Vec::new(),
             named_struct_decls: HashMap::new(),
+            guest_type_declared_names: HashMap::new(),
             debug,
             type_map: None,
             script_functions: Vec::new(),
@@ -742,6 +919,7 @@ impl Program {
             root_callable_bindings: Vec::new(),
             exported_callables: Vec::new(),
             ret_cleanups: Vec::new(),
+            fragment_entries: Vec::new(),
             decoded_instruction_data_cache: Arc::new(OnceLock::new()),
             operand_type_hints_cache: Arc::new(OnceLock::new()),
         }
@@ -819,6 +997,24 @@ impl Program {
         self
     }
 
+    /// Attaches declared-name provenance for the transported guest decls.
+    /// Keys must equal [`Self::named_struct_decls`]' keys; the append seam
+    /// fails closed on disagreement.
+    pub(crate) fn with_guest_type_declared_names(
+        mut self,
+        guest_type_declared_names: HashMap<String, String>,
+    ) -> Self {
+        self.guest_type_declared_names = guest_type_declared_names;
+        self
+    }
+
+    /// Declared source spelling for every guest type on this program, keyed by
+    /// internal name. Empty when the program carries no provenance (decoded or
+    /// hand-built programs), which selects the legacy key-only merge rule.
+    pub fn guest_type_declared_names(&self) -> &HashMap<String, String> {
+        &self.guest_type_declared_names
+    }
+
     /// Guest/source named-struct declarations transported on this program.
     ///
     /// Host catalog structs are not included; they stay on the bound registry
@@ -857,6 +1053,388 @@ impl Program {
         self
     }
 
+    /// Appended entries in append order. Empty for every program that never
+    /// merged a fragment.
+    pub fn fragment_entries(&self) -> &[FragmentEntry] {
+        &self.fragment_entries
+    }
+
+    /// Resolves a prototype id to its append record, when it is a synthetic
+    /// fragment entry.
+    pub fn fragment_entry(&self, prototype_id: u32) -> Option<&FragmentEntry> {
+        self.fragment_entries
+            .iter()
+            .find(|entry| entry.prototype_id == prototype_id)
+    }
+
+    /// Merges `fragment` into this program and returns a new immutable program
+    /// whose id space extends this one. `self` is untouched.
+    ///
+    /// `fragment_locals` is the frame size the fragment's root statement list
+    /// expects (the compiler's `CompiledProgram::locals`), not
+    /// `fragment.local_count`. Everything appended is numbered after the
+    /// parent's ids, so every pre-existing prototype/script/constant/import id
+    /// and code ip keeps its value.
+    ///
+    /// Host imports are merged by identity, not by position: a fragment import
+    /// that matches an already-merged import (name, arity, return type and
+    /// catalog schema) reuses that slot, and every fragment `Call` /
+    /// `CallableTarget::HostImport` operand is relocated onto it. Only a
+    /// genuinely new identity extends the table, so appending the same names
+    /// again never grows the import table and a plan-bound VM keeps resolving
+    /// the same slots.
+    pub fn append_fragment(
+        &self,
+        fragment: Program,
+        fragment_locals: usize,
+        label: Option<&str>,
+        budget: &FragmentBudget,
+    ) -> Result<AppendedProgram, AppendError> {
+        let parent_entries = self.fragment_entries.clone();
+        let appended_entries =
+            parent_entries
+                .len()
+                .checked_add(1)
+                .ok_or(AppendError::BudgetExceeded {
+                    what: "entries",
+                    requested: usize::MAX,
+                    limit: budget.max_entries,
+                })?;
+        if appended_entries > budget.max_entries {
+            return Err(AppendError::BudgetExceeded {
+                what: "entries",
+                requested: appended_entries,
+                limit: budget.max_entries,
+            });
+        }
+        let mut appended_code_bytes = fragment.code.len();
+        let mut appended_prototypes = fragment
+            .callable_prototypes
+            .len()
+            .checked_add(1)
+            .ok_or(AppendError::ProgramTooLarge("callable prototypes"))?;
+        let mut appended_constants = fragment.constants.len();
+        for entry in &parent_entries {
+            appended_code_bytes = appended_code_bytes.checked_add(entry.code.len()).ok_or(
+                AppendError::BudgetExceeded {
+                    what: "appended code bytes",
+                    requested: usize::MAX,
+                    limit: budget.max_appended_code_bytes,
+                },
+            )?;
+            appended_prototypes = appended_prototypes
+                .checked_add(entry.prototypes.len().saturating_add(1))
+                .ok_or(AppendError::ProgramTooLarge("callable prototypes"))?;
+            appended_constants = appended_constants
+                .checked_add(entry.constants.len())
+                .ok_or(AppendError::BudgetExceeded {
+                    what: "appended constants",
+                    requested: usize::MAX,
+                    limit: budget.max_appended_constants,
+                })?;
+        }
+        if appended_code_bytes > budget.max_appended_code_bytes {
+            return Err(AppendError::BudgetExceeded {
+                what: "appended code bytes",
+                requested: appended_code_bytes,
+                limit: budget.max_appended_code_bytes,
+            });
+        }
+        if appended_prototypes > budget.max_appended_prototypes {
+            return Err(AppendError::BudgetExceeded {
+                what: "appended prototypes",
+                requested: appended_prototypes,
+                limit: budget.max_appended_prototypes,
+            });
+        }
+        if appended_constants > budget.max_appended_constants {
+            return Err(AppendError::BudgetExceeded {
+                what: "appended constants",
+                requested: appended_constants,
+                limit: budget.max_appended_constants,
+            });
+        }
+
+        // Guest type-identity unification. Runs before any relocation reads a
+        // schema: prototype (below), cleanup, and decl-body schemas must all
+        // observe post-rename names. The declared names are retained on
+        // `Program` by the compiler, so this works for lowered/synthetic decls
+        // with no parser semantic index or declaration span.
+        let mut fragment = fragment;
+        let rename_plan = plan_guest_type_renames(self, &fragment, appended_entries)?;
+        apply_guest_type_renames(&mut fragment, &rename_plan);
+
+        // Import adoption. A fragment import that names an existing merged
+        // import (same name, arity, return type and parameter shape, ignoring
+        // the catalog-wide fingerprint) reuses that slot; only genuinely new
+        // names extend the table. This must run
+        // against the post-rename fragment, and before any relocation reads an
+        // import index.
+        let import_plan = plan_fragment_imports(self, &fragment)?;
+
+        let delta_code = u32::try_from(self.code.len())
+            .map_err(|_| AppendError::ProgramTooLarge("code length"))?;
+        let delta_const = u32::try_from(self.constants.len())
+            .map_err(|_| AppendError::ProgramTooLarge("constant count"))?;
+        let delta_proto = u32::try_from(self.callable_prototypes.len())
+            .map_err(|_| AppendError::ProgramTooLarge("callable prototype count"))?;
+        let delta_script = u32::try_from(self.script_functions.len())
+            .map_err(|_| AppendError::ProgramTooLarge("script function count"))?;
+
+        // Root frame size: the caller-declared locals, the fragment's own
+        // inferred/declared count, and every relocated root callable binding,
+        // bounded by the same ceiling the VM applies to constructed frames.
+        let max_binding_slot = fragment
+            .root_callable_bindings
+            .iter()
+            .map(|binding| binding.local_slot as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let entry_locals = fragment_locals
+            .max(fragment.local_count)
+            .max(max_binding_slot);
+        if entry_locals > MAX_FRAME_LOCAL_COUNT {
+            return Err(AppendError::FrameLocalLimit {
+                requested: entry_locals,
+                limit: MAX_FRAME_LOCAL_COUNT,
+            });
+        }
+
+        // The fragment's root statement list is the `prototype_id: None`
+        // region starting at ip 0 (codegen emits it first).
+        let fragment_root_end = fragment
+            .function_regions
+            .iter()
+            .find(|region| region.prototype_id.is_none() && region.start_ip == 0)
+            .map(|region| region.end_ip)
+            .unwrap_or_else(|| fragment.code.len() as u32);
+        let entry_end = fragment_root_end
+            .checked_add(delta_code)
+            .ok_or(AppendError::ProgramTooLarge("fragment root region end"))?;
+
+        let relocated_code = relocate_fragment_code(
+            &fragment,
+            delta_code,
+            delta_const,
+            delta_proto,
+            &import_plan.slots,
+        )?;
+        let relocated_code_len = u32::try_from(relocated_code.len())
+            .map_err(|_| AppendError::ProgramTooLarge("fragment code length"))?;
+
+        let mut code = self.code.clone();
+        code.extend(relocated_code);
+        if code.len() > u32::MAX as usize {
+            return Err(AppendError::ProgramTooLarge("merged code length"));
+        }
+
+        let mut constants = self.constants.clone();
+        constants.extend(fragment.constants.iter().cloned());
+
+        // Host import schemas come from the merge plan: adopted slots keep the
+        // parent's identity (upgraded from legacy `None` when the fragment
+        // carries the full catalog schema), appended slots carry the fragment's.
+        // An all-`None` table stays the empty legacy representation.
+        let imports = import_plan.imports;
+        let host_import_schemas = import_plan.schemas;
+
+        let mut script_functions = self.script_functions.clone();
+        for function in &fragment.script_functions {
+            script_functions.push(ScriptFunction {
+                entry_ip: function
+                    .entry_ip
+                    .checked_add(delta_code)
+                    .ok_or(AppendError::ProgramTooLarge("script function entry ip"))?,
+                end_ip: function
+                    .end_ip
+                    .checked_add(delta_code)
+                    .ok_or(AppendError::ProgramTooLarge("script function end ip"))?,
+            });
+        }
+
+        let mut callable_prototypes = self.callable_prototypes.clone();
+        for prototype in &fragment.callable_prototypes {
+            let mut relocated = prototype.clone();
+            match relocated.target {
+                CallableTarget::ScriptFunction(id) => {
+                    if id as usize >= fragment.script_functions.len() {
+                        return Err(AppendError::InvalidCallablePrototype(id));
+                    }
+                    relocated.target =
+                        CallableTarget::ScriptFunction(id.checked_add(delta_script).ok_or(
+                            AppendError::ProgramTooLarge("script function prototype target"),
+                        )?);
+                }
+                CallableTarget::HostImport(index) => {
+                    // Builtin call ids are immutable; host slots are adopted or
+                    // appended by import name.
+                    relocated.target = CallableTarget::HostImport(relocate_host_call_index(
+                        index,
+                        &import_plan.slots,
+                    )?);
+                }
+            }
+            callable_prototypes.push(relocated);
+        }
+
+        // The synthetic zero-arity entry script function and prototype go
+        // after every fragment-owned id.
+        let entry_script_id = u32::try_from(script_functions.len())
+            .map_err(|_| AppendError::ProgramTooLarge("script function count"))?;
+        script_functions.push(ScriptFunction {
+            entry_ip: delta_code,
+            end_ip: entry_end,
+        });
+        let entry_prototype_id = u32::try_from(callable_prototypes.len())
+            .map_err(|_| AppendError::ProgramTooLarge("callable prototype count"))?;
+        callable_prototypes.push(CallablePrototype {
+            kind: CallableKind::FunctionItem,
+            target: CallableTarget::ScriptFunction(entry_script_id),
+            arity: 0,
+            frame_local_count: entry_locals,
+            parameter_slots: Vec::new(),
+            capture_source_slots: Vec::new(),
+            capture_slots: Vec::new(),
+            capture_modes: Vec::new(),
+            self_slot: None,
+            schema: None,
+        });
+
+        let mut function_regions = self.function_regions.clone();
+        for region in &fragment.function_regions {
+            function_regions.push(FunctionRegion {
+                start_ip: region
+                    .start_ip
+                    .checked_add(delta_code)
+                    .ok_or(AppendError::ProgramTooLarge("function region start ip"))?,
+                end_ip: region
+                    .end_ip
+                    .checked_add(delta_code)
+                    .ok_or(AppendError::ProgramTooLarge("function region end ip"))?,
+                prototype_id: match region.prototype_id {
+                    Some(id) => Some(
+                        id.checked_add(delta_proto)
+                            .ok_or(AppendError::ProgramTooLarge("function region prototype id"))?,
+                    ),
+                    None => None,
+                },
+            });
+        }
+
+        let mut ret_cleanups = self.ret_cleanups.clone();
+        for plan in &fragment.ret_cleanups {
+            let mut relocated = plan.clone();
+            relocated.site = relocated
+                .site
+                .checked_add(delta_code)
+                .ok_or(AppendError::ProgramTooLarge("cleanup site"))?;
+            ret_cleanups.push(relocated);
+        }
+
+        let mut named_struct_decls = self.named_struct_decls.clone();
+        for (name, decl) in &fragment.named_struct_decls {
+            match named_struct_decls.get(name) {
+                Some(existing) if existing != decl => {
+                    return Err(AppendError::NamedStructConflict(name.as_str().into()));
+                }
+                Some(_) => {}
+                None => {
+                    named_struct_decls.insert(name.clone(), decl.clone());
+                }
+            }
+        }
+
+        // Declared-name provenance merges alongside the decl table it
+        // describes: after the rename plan above, every fragment provenance
+        // key is exactly a fragment decl key (or an adopted parent key), so the
+        // provenance ⇔ decl-table invariant holds for a later append.
+        let mut guest_type_declared_names = self.guest_type_declared_names.clone();
+        for (internal, declared) in &fragment.guest_type_declared_names {
+            guest_type_declared_names
+                .entry(internal.clone())
+                .or_insert_with(|| declared.clone());
+        }
+
+        let mut type_map = self.type_map.clone();
+        if let Some(fragment_map) = &fragment.type_map {
+            let merged = type_map.get_or_insert_with(|| TypeMap {
+                strict_types: fragment_map.strict_types,
+                ..TypeMap::default()
+            });
+            for (ip, types) in &fragment_map.operand_types {
+                let shifted = (*ip as u64)
+                    .checked_add(u64::from(delta_code))
+                    .ok_or(AppendError::ProgramTooLarge("operand hint offset"))?;
+                merged.operand_types.insert(shifted as usize, *types);
+            }
+        }
+
+        let debug = fragment.debug.as_ref().map(|info| {
+            let mut shifted = info.clone();
+            for line in &mut shifted.lines {
+                line.offset = line.offset.saturating_add(delta_code);
+            }
+            shifted
+        });
+
+        let entry_bindings = fragment
+            .root_callable_bindings
+            .iter()
+            .map(|binding| {
+                Ok(RootCallableBinding {
+                    local_slot: binding.local_slot,
+                    prototype_id: binding.prototype_id.checked_add(delta_proto).ok_or(
+                        AppendError::ProgramTooLarge("root callable binding prototype id"),
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>, AppendError>>()?;
+
+        let constants_end = u32::try_from(constants.len())
+            .map_err(|_| AppendError::ProgramTooLarge("constant count"))?;
+        let code_end = delta_code
+            .checked_add(relocated_code_len)
+            .ok_or(AppendError::ProgramTooLarge("merged code length"))?;
+        let mut fragment_entries = parent_entries;
+        fragment_entries.push(FragmentEntry {
+            prototype_id: entry_prototype_id,
+            prototypes: delta_proto..entry_prototype_id,
+            constants: delta_const..constants_end,
+            code: delta_code..code_end,
+            local_count: entry_locals,
+            root_callable_bindings: entry_bindings,
+            debug,
+            label: label.map(Into::into),
+        });
+
+        let program = Program {
+            constants,
+            code,
+            local_count: self.local_count,
+            imports,
+            host_import_schemas,
+            named_struct_decls,
+            guest_type_declared_names,
+            debug: self.debug.clone(),
+            type_map,
+            script_functions,
+            callable_prototypes,
+            function_regions,
+            root_callable_bindings: self.root_callable_bindings.clone(),
+            exported_callables: self.exported_callables.clone(),
+            ret_cleanups,
+            fragment_entries,
+            decoded_instruction_data_cache: Arc::new(OnceLock::new()),
+            operand_type_hints_cache: Arc::new(OnceLock::new()),
+        };
+        let entry = program
+            .fragment_entries
+            .last()
+            .cloned()
+            .expect("fragment entry pushed above");
+        Ok(AppendedProgram { program, entry })
+    }
+
     #[allow(dead_code)]
     pub(crate) fn shared_decoded_instruction_data(&self) -> Arc<DecodedInstructionData> {
         Arc::clone(
@@ -871,6 +1449,543 @@ impl Program {
             .get_or_init(|| build_operand_type_hints(self.code.len(), self.type_map.as_ref()))
             .clone()
     }
+}
+
+/// Marker prefix distinguishing a declared-name-normalized schema leaf from any
+/// internal type name, so normalization can never conflate the two.
+const DECLARED_NAME_MARKER: char = '\u{1}';
+
+/// Deterministic name minted for a re-keyed appended guest type.
+///
+/// The compiler's only guest minting family is
+/// `__guest_type_m{module}_s{index}` (compile-local rank), so this family is
+/// un-mintable by any later compile *and* unknown to every host catalog. Host
+/// lookup wins on name collisions, so a fresh name must never be a catalog
+/// name.
+fn appended_guest_type_name(entry_ordinal: usize, ordinal: usize) -> String {
+    format!("__guest_type_append_e{entry_ordinal}_s{ordinal}")
+}
+
+/// One append's guest-type merge plan.
+struct GuestTypeRenamePlan {
+    /// Fragment internal name -> merged internal name (parent key or fresh).
+    renames: HashMap<String, String>,
+    /// Unified target -> the parent declaration the merge keeps verbatim.
+    adopted: HashMap<String, StructDecl>,
+}
+
+/// Fails closed when declared-name provenance and the guest decl table
+/// disagree. An orphaned entry is a compiler bug, never a silent fallback.
+fn check_guest_type_provenance(program: &Program) -> Result<(), AppendError> {
+    for internal in program.guest_type_declared_names.keys() {
+        if !program.named_struct_decls.contains_key(internal) {
+            return Err(AppendError::NamedStructProvenance(internal.clone().into()));
+        }
+    }
+    Ok(())
+}
+
+/// Internal name -> normalized declared-name leaf for `remap_type_schema_names`.
+fn declared_name_spellings(declared: &HashMap<String, String>) -> HashMap<String, String> {
+    declared
+        .iter()
+        .map(|(internal, name)| {
+            (
+                internal.clone(),
+                format!("{DECLARED_NAME_MARKER}decl:{name}"),
+            )
+        })
+        .collect()
+}
+
+/// Rewrites every nested `TypeSchema::Named` internal name to its declared
+/// spelling, producing a schema that is comparable across compiles.
+///
+/// `TypeSchema` is a finite tree: guest recursion lives in the name graph, so a
+/// `Named` leaf is never expanded and no cycle machinery is needed.
+fn declared_name_normalized_schema(
+    schema: &TypeSchema,
+    spellings: &HashMap<String, String>,
+) -> TypeSchema {
+    let mut normalized = schema.clone();
+    crate::compiler::linker::remap_type_schema_names(&mut normalized, spellings);
+    normalized
+}
+
+/// Two declarations denote the same type iff they share the declared name
+/// (checked by the caller), type parameters, origin, and declared-name-
+/// normalized body.
+fn same_declared_type(
+    lhs: &StructDecl,
+    lhs_spellings: &HashMap<String, String>,
+    rhs: &StructDecl,
+    rhs_spellings: &HashMap<String, String>,
+) -> bool {
+    lhs.type_params == rhs.type_params
+        && lhs.origin == rhs.origin
+        && declared_name_normalized_schema(&lhs.body_schema, lhs_spellings)
+            == declared_name_normalized_schema(&rhs.body_schema, rhs_spellings)
+}
+
+/// Plans the fragment-side renames that make the fragment's guest type
+/// declarations merge by identity instead of by compile-local rank.
+///
+/// Rules (fail-closed):
+/// - a fragment decl with no declared-name provenance keeps the legacy key-only
+///   rule (the caller's merge decides);
+/// - same declared name + equal `(type_params, origin, normalized body)` as a
+///   parent decl ⇒ unify onto the parent key (`min` candidate, deterministic).
+///   Another same-named parent decl with a *different* body is a legitimately
+///   distinct type from another module: untouched;
+/// - same declared name but no equal parent candidate ⇒
+///   [`AppendError::NamedStructConflict`], naming the declared type;
+/// - different declared name ⇒ never unified. A parent key collision is a rank
+///   artefact and carries no identity, so the fragment decl is re-keyed to an
+///   un-mintable fresh name.
+fn plan_guest_type_renames(
+    parent: &Program,
+    fragment: &Program,
+    entry_ordinal: usize,
+) -> Result<GuestTypeRenamePlan, AppendError> {
+    let mut plan = GuestTypeRenamePlan {
+        renames: HashMap::new(),
+        adopted: HashMap::new(),
+    };
+    // F2 applies to the parent regardless of the fragment: an orphaned
+    // provenance entry is a compiler bug, never a silent fallback.
+    check_guest_type_provenance(parent)?;
+    // F5: no fragment provenance means no declared identity to key on.
+    if fragment.guest_type_declared_names.is_empty() {
+        return Ok(plan);
+    }
+    check_guest_type_provenance(fragment)?;
+
+    let parent_spellings = declared_name_spellings(&parent.guest_type_declared_names);
+    let fragment_spellings = declared_name_spellings(&fragment.guest_type_declared_names);
+
+    // Parent candidates per declared name, in deterministic (sorted) order.
+    let mut sorted_parent = parent
+        .guest_type_declared_names
+        .iter()
+        .collect::<Vec<(&String, &String)>>();
+    sorted_parent.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+    let mut candidates: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (internal, declared) in sorted_parent {
+        candidates
+            .entry(declared.as_str())
+            .or_default()
+            .push(internal.as_str());
+    }
+
+    let mut sorted_fragment = fragment
+        .guest_type_declared_names
+        .iter()
+        .collect::<Vec<(&String, &String)>>();
+    sorted_fragment.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+
+    let mut normalized = HashMap::<&str, TypeSchema>::new();
+    let mut rekey = Vec::<&String>::new();
+    for (internal, declared) in sorted_fragment {
+        let fragment_decl = &fragment.named_struct_decls[internal];
+        let fragment_normalized =
+            declared_name_normalized_schema(&fragment_decl.body_schema, &fragment_spellings);
+        if let Some(parent_candidates) = candidates.get(declared.as_str()) {
+            let mut target: Option<&str> = None;
+            for candidate in parent_candidates {
+                let parent_decl = &parent.named_struct_decls[*candidate];
+                if same_declared_type(
+                    parent_decl,
+                    &parent_spellings,
+                    fragment_decl,
+                    &fragment_spellings,
+                ) {
+                    target = Some(match target {
+                        Some(previous) if previous < *candidate => previous,
+                        _ => *candidate,
+                    });
+                }
+            }
+            let Some(target) = target else {
+                return Err(AppendError::NamedStructConflict(declared.clone().into()));
+            };
+            plan.renames.insert(internal.clone(), target.to_string());
+            plan.adopted.insert(
+                target.to_string(),
+                parent.named_struct_decls[target].clone(),
+            );
+            normalized.insert(internal.as_str(), fragment_normalized);
+            continue;
+        }
+        if parent.named_struct_decls.contains_key(internal) {
+            rekey.push(internal);
+        }
+        normalized.insert(internal.as_str(), fragment_normalized);
+    }
+
+    if !rekey.is_empty() {
+        rekey.sort();
+        let mut ordinal = 0usize;
+        for internal in rekey {
+            loop {
+                let fresh = appended_guest_type_name(entry_ordinal, ordinal);
+                ordinal = ordinal
+                    .checked_add(1)
+                    .ok_or(AppendError::ProgramTooLarge("appended guest type names"))?;
+                if parent.named_struct_decls.contains_key(&fresh)
+                    || fragment.named_struct_decls.contains_key(&fresh)
+                    || plan.renames.values().any(|target| *target == fresh)
+                {
+                    continue;
+                }
+                plan.renames.insert(internal.clone(), fresh);
+                break;
+            }
+        }
+    }
+
+    // F3: two fragment decls may share a target only when they are the same
+    // declared type with a normalized-equal body.
+    let mut seen_targets = HashMap::<&str, &str>::new();
+    let sorted_renames = {
+        let mut entries = plan.renames.iter().collect::<Vec<(&String, &String)>>();
+        entries.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+        entries
+    };
+    for (source, target) in sorted_renames {
+        if let Some(previous) = seen_targets.insert(target.as_str(), source.as_str())
+            && (fragment.guest_type_declared_names.get(previous)
+                != fragment.guest_type_declared_names.get(source)
+                || normalized[previous] != normalized[source.as_str()])
+        {
+            let declared = fragment
+                .guest_type_declared_names
+                .get(source)
+                .cloned()
+                .unwrap_or_else(|| source.clone());
+            return Err(AppendError::NamedStructConflict(declared.into()));
+        }
+    }
+
+    Ok(plan)
+}
+
+/// Applies the planned renames to the owned fragment before any relocation
+/// reads a schema. Rewrites decl keys and `StructDecl.name`, decl bodies,
+/// prototype schemas, `RetCleanupLocal` schemas, `TypeMap.local_schemas`, and
+/// rekeys the fragment's declared-name provenance so the
+/// provenance ⇔ decl-table invariant survives a second append.
+fn apply_guest_type_renames(fragment: &mut Program, plan: &GuestTypeRenamePlan) {
+    if plan.renames.is_empty() {
+        return;
+    }
+    let renames = &plan.renames;
+    let mut decls = HashMap::with_capacity(fragment.named_struct_decls.len());
+    for (internal, mut decl) in std::mem::take(&mut fragment.named_struct_decls) {
+        let target = renames.get(&internal).cloned().unwrap_or(internal);
+        if let Some(adopted) = plan.adopted.get(&target) {
+            // A unified declaration keeps the parent's verbatim declaration:
+            // it is the same type by declared identity, and the parent body
+            // already uses parent names (the rename map must not touch it).
+            decls.insert(target, adopted.clone());
+            continue;
+        }
+        decl.name = target.clone();
+        crate::compiler::linker::remap_type_schema_names(&mut decl.body_schema, renames);
+        decls.insert(target, decl);
+    }
+    fragment.named_struct_decls = decls;
+
+    for prototype in &mut fragment.callable_prototypes {
+        if let Some(schema) = prototype.schema.as_mut() {
+            crate::compiler::linker::remap_type_schema_names(schema, renames);
+        }
+    }
+    for cleanup in &mut fragment.ret_cleanups {
+        for local in &mut cleanup.locals {
+            crate::compiler::linker::remap_type_schema_names(&mut local.schema, renames);
+        }
+    }
+    if let Some(map) = fragment.type_map.as_mut() {
+        for schema in map.local_schemas.iter_mut().flatten() {
+            crate::compiler::linker::remap_type_schema_names(schema, renames);
+        }
+    }
+
+    let mut declared_names = HashMap::with_capacity(fragment.guest_type_declared_names.len());
+    for (internal, declared) in std::mem::take(&mut fragment.guest_type_declared_names) {
+        let target = renames.get(&internal).cloned().unwrap_or(internal);
+        declared_names.entry(target).or_insert(declared);
+    }
+    fragment.guest_type_declared_names = declared_names;
+}
+
+/// One append's host-import merge.
+struct FragmentImportPlan {
+    /// Fragment-local import index -> merged import slot.
+    slots: Vec<u16>,
+    /// The merged import table. The parent prefix is unchanged.
+    imports: Vec<HostImport>,
+    /// Schemas aligned with `imports`; empty keeps the legacy name/arity-only
+    /// representation.
+    schemas: Vec<Option<HostImportSchema>>,
+}
+
+/// True when a fragment import is compatible with an existing merged slot
+/// under schema-aware adoption rules.
+///
+/// The reuse key is the import's structural identity, not the name alone: a
+/// same-named import with a different arity, return type or parameter
+/// value-type/passing shape is a distinct binding (overload) and is never
+/// compatible. The catalog-wide fingerprint is deliberately excluded — it
+/// identifies the whole catalog, so a fragment compiled against an
+/// eval-extended catalog would otherwise carry an unmatchable fingerprint for
+/// an unchanged import and append a duplicate slot. A missing side is
+/// compatible with a typed one — a legacy fragment import may reuse a typed
+/// parent slot, and a fragment schema may upgrade a legacy parent slot.
+///
+/// Compatibility alone is not adoption: the caller counts compatible
+/// candidates and adopts only when there is exactly one. A missing side
+/// against several typed candidates is ambiguous and must fail closed instead
+/// of picking the first slot.
+fn adoptable_import(
+    existing: &HostImport,
+    existing_schema: Option<&HostImportSchema>,
+    import: &HostImport,
+    schema: Option<&HostImportSchema>,
+) -> bool {
+    existing.name == import.name
+        && existing.arity == import.arity
+        && existing.return_type == import.return_type
+        && match (existing_schema, schema) {
+            (Some(existing), Some(incoming)) => existing.structurally_eq(incoming),
+            _ => true,
+        }
+}
+
+/// Plans the merged import table for one append.
+///
+/// Every fragment import whose identity matches exactly one already-merged
+/// import adopts that slot, so the merged table does not grow by duplicates.
+/// Only genuinely new identities are appended after the parent prefix, and
+/// their slots stay below the builtin call-index range. A fragment import that
+/// is compatible with more than one merged slot (for example a schema-less
+/// fragment import against two typed overloads of the same name and arity)
+/// fails closed with [`AppendError::AmbiguousHostImport`]: the merge never
+/// guesses which overload the fragment's call means.
+fn plan_fragment_imports(
+    parent: &Program,
+    fragment: &Program,
+) -> Result<FragmentImportPlan, AppendError> {
+    let parent_schemas = if parent.host_import_schemas.is_empty() {
+        vec![None; parent.imports.len()]
+    } else {
+        parent.host_import_schemas.clone()
+    };
+    let fragment_schemas = if fragment.host_import_schemas.is_empty() {
+        vec![None; fragment.imports.len()]
+    } else {
+        fragment.host_import_schemas.clone()
+    };
+
+    // Name/arity/return-type -> merged slots, so adoption is a bounded lookup
+    // even for large import tables. A name with several catalog overloads
+    // records several slots and each candidate is matched on full identity.
+    type ImportKey = (String, u8, ValueType);
+    let mut identity_slots: HashMap<ImportKey, Vec<u16>> = HashMap::new();
+    for (slot, import) in parent.imports.iter().enumerate() {
+        identity_slots
+            .entry((import.name.clone(), import.arity, import.return_type))
+            .or_default()
+            .push(slot as u16);
+    }
+
+    // Collect every compatible candidate so adoption is decided by the whole
+    // candidate set, never by first match.
+    let mut imports = parent.imports.clone();
+    let mut schemas = parent_schemas;
+    let mut slots = Vec::with_capacity(fragment.imports.len());
+    for (index, import) in fragment.imports.iter().enumerate() {
+        let fragment_schema = fragment_schemas.get(index).cloned().flatten();
+        let key = (import.name.clone(), import.arity, import.return_type);
+        let compatible: Vec<u16> = identity_slots
+            .get(&key)
+            .map(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|slot| {
+                        adoptable_import(
+                            &imports[*slot as usize],
+                            schemas[*slot as usize].as_ref(),
+                            import,
+                            fragment_schema.as_ref(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let adopted = match compatible.as_slice() {
+            [] => None,
+            [slot] => Some(*slot),
+            // A missing schema side is compatible with every typed candidate,
+            // so adopting the first would silently relocate this fragment's
+            // call onto an arbitrary overload. Fail closed instead.
+            candidates => {
+                return Err(AppendError::AmbiguousHostImport {
+                    name: import.name.clone().into_boxed_str(),
+                    candidates: candidates.len(),
+                });
+            }
+        };
+        let slot = match adopted {
+            Some(slot) => {
+                // A legacy parent identity is upgraded by the fragment's full
+                // catalog schema for the same import.
+                if schemas[slot as usize].is_none() && fragment_schema.is_some() {
+                    schemas[slot as usize] = fragment_schema;
+                }
+                slot
+            }
+            None => {
+                let slot = u16::try_from(imports.len())
+                    .map_err(|_| AppendError::ProgramTooLarge("host import count"))?;
+                imports.push(import.clone());
+                schemas.push(fragment_schema);
+                identity_slots.entry(key).or_default().push(slot);
+                slot
+            }
+        };
+        if slot >= FIRST_BUILTIN_CALL_INDEX {
+            return Err(AppendError::IndexOverflow {
+                what: "host import slot",
+                index: u64::from(slot),
+            });
+        }
+        slots.push(slot);
+    }
+
+    if schemas.iter().all(Option::is_none) {
+        // Preserve legacy "no schema table" representation exactly.
+        schemas.clear();
+    }
+    Ok(FragmentImportPlan {
+        slots,
+        imports,
+        schemas,
+    })
+}
+
+/// Rebases one fragment host call site onto its merged import slot.
+///
+/// Builtin ids live in `0xFF8C..=0xFFFF` and are immutable; host slots are
+/// adopted or appended by name, so every in-range operand must name an index
+/// the fragment itself declares. A mapping onto the builtin range is rejected
+/// rather than silently reinterpreting the call.
+fn relocate_host_call_index(index: u16, import_slots: &[u16]) -> Result<u16, AppendError> {
+    if index >= FIRST_BUILTIN_CALL_INDEX {
+        return Ok(index);
+    }
+    let slot = import_slots
+        .get(usize::from(index))
+        .copied()
+        .ok_or(AppendError::InvalidHostImport(usize::from(index)))?;
+    if slot >= FIRST_BUILTIN_CALL_INDEX {
+        return Err(AppendError::IndexOverflow {
+            what: "host import call index",
+            index: u64::from(slot),
+        });
+    }
+    Ok(slot)
+}
+
+fn relocate_fragment_code(
+    fragment: &Program,
+    delta_code: u32,
+    delta_const: u32,
+    delta_proto: u32,
+    import_slots: &[u16],
+) -> Result<Vec<u8>, AppendError> {
+    let code = &fragment.code;
+
+    // Jump targets in the fragment are absolute fragment-local ips, so a
+    // valid target must both stay inside this code and land on an instruction
+    // boundary this walker can produce.
+    let mut starts = vec![false; code.len()];
+    let mut ip = 0usize;
+    while ip < code.len() {
+        starts[ip] = true;
+        let opcode =
+            OpCode::try_from(code[ip]).map_err(|_| AppendError::InvalidOpcode(code[ip]))?;
+        let next = ip
+            .checked_add(1 + opcode.operand_len())
+            .ok_or(AppendError::TruncatedCode)?;
+        if next > code.len() {
+            return Err(AppendError::TruncatedCode);
+        }
+        ip = next;
+    }
+
+    let mut out = Vec::with_capacity(code.len());
+    let mut ip = 0usize;
+    while ip < code.len() {
+        let opcode =
+            OpCode::try_from(code[ip]).map_err(|_| AppendError::InvalidOpcode(code[ip]))?;
+        let operand_len = opcode.operand_len();
+        let operands = &code[ip + 1..ip + 1 + operand_len];
+        out.push(code[ip]);
+        match opcode {
+            OpCode::Ldc => {
+                let index = u32::from_le_bytes(operands.try_into().expect("ldc operand"));
+                let shifted = u64::from(index) + u64::from(delta_const);
+                if shifted > u64::from(u32::MAX) {
+                    return Err(AppendError::IndexOverflow {
+                        what: "constant",
+                        index: shifted,
+                    });
+                }
+                out.extend_from_slice(&(shifted as u32).to_le_bytes());
+            }
+            OpCode::Br | OpCode::Brfalse => {
+                let target = u32::from_le_bytes(operands[..4].try_into().expect("branch target"));
+                if target as usize >= code.len() || !starts[target as usize] {
+                    return Err(AppendError::InvalidJumpTarget { target });
+                }
+                let shifted = u64::from(target) + u64::from(delta_code);
+                if shifted > u64::from(u32::MAX) {
+                    return Err(AppendError::IndexOverflow {
+                        what: "branch target",
+                        index: shifted,
+                    });
+                }
+                out.extend_from_slice(&(shifted as u32).to_le_bytes());
+            }
+            OpCode::Call => {
+                let index = u16::from_le_bytes(operands[..2].try_into().expect("call index"));
+                let relocated = relocate_host_call_index(index, import_slots)?;
+                out.extend_from_slice(&relocated.to_le_bytes());
+                out.push(operands[2]);
+            }
+            OpCode::CallScript => {
+                let prototype_id =
+                    u32::from_le_bytes(operands[..4].try_into().expect("callscript prototype"));
+                if prototype_id as usize >= fragment.callable_prototypes.len() {
+                    return Err(AppendError::InvalidCallablePrototype(prototype_id));
+                }
+                let shifted = u64::from(prototype_id) + u64::from(delta_proto);
+                if shifted > u64::from(u32::MAX) {
+                    return Err(AppendError::IndexOverflow {
+                        what: "script prototype",
+                        index: shifted,
+                    });
+                }
+                out.extend_from_slice(&(shifted as u32).to_le_bytes());
+                out.push(operands[4]);
+            }
+            _ => out.extend_from_slice(operands),
+        }
+        ip += 1 + operand_len;
+    }
+    Ok(out)
 }
 
 #[allow(dead_code)]

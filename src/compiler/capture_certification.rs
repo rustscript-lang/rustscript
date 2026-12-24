@@ -14,6 +14,11 @@ impl CertifiedCompilation {
         drop(facts);
         compiled
     }
+    /// Splits the unchanged artifact from the compiler-issued facts for an
+    /// in-process append. Crate-visible only: no public path hands out facts.
+    pub(crate) fn into_parts(self) -> (CompiledProgram, CaptureCertification) {
+        (self.compiled, self.facts)
+    }
     #[cfg(feature = "runtime")]
     pub fn into_vm(self) -> crate::vm::VmResult<crate::vm::Vm> {
         let mut vm = self.compiled.into_vm()?;

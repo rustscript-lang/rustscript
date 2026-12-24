@@ -674,6 +674,7 @@ impl Vm {
             operand_stack_base,
             None,
             crate::vm::instance::FrameContinuation::ReturnToHost,
+            true,
         )?;
         *entered = true;
         match outcome {

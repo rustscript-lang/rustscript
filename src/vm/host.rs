@@ -1082,6 +1082,27 @@ pub struct HostBindingPlan {
     registry_generation: u64,
 }
 
+/// The import-table prefix one registry already bound positionally on a VM.
+///
+/// Retained by [`Vm`] so an append can register only its appended suffix: the
+/// bound slots keep the functions they were bound to — including a legacy
+/// name/arity-only binding whose program-side schema an append later upgrades —
+/// instead of being re-planned against the registry as a different identity.
+/// `resolved_calls[j]` is the VM slot prefix import `j` resolves to, and
+/// `registry_slot_to_vm_slot` maps the registry entries those slots were
+/// registered from, so a suffix import the registry already holds reuses its VM
+/// slot instead of duplicating it. `installed_schemas` is the host table's
+/// schema vector as this prefix was recorded; embedder registrations that
+/// append after it are preserved and new imports register beyond them.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundImportPrefix {
+    pub(crate) imports: Vec<HostImport>,
+    pub(crate) schemas: Vec<Option<HostImportSchema>>,
+    pub(crate) resolved_calls: Vec<u16>,
+    pub(crate) registry_slot_to_vm_slot: HashMap<u16, u16>,
+    pub(crate) installed_schemas: Vec<Option<HostImportSchema>>,
+}
+
 #[derive(Clone)]
 pub struct HostFunctionRegistry {
     entries: Arc<Vec<RegistryEntry>>,
@@ -1752,6 +1773,21 @@ impl HostFunctionRegistry {
             &vm.program.host_import_schemas,
         )?;
         self.bind_vm_with_plan(vm, &plan)?;
+        // Retain the registry snapshot and its import prefix so an append that
+        // adds imports after this binding can register only the new suffix.
+        vm.host.bound_registry = Some(self.clone());
+        vm.host.bound_import_prefix = Some(BoundImportPrefix {
+            imports: plan.import_signature.clone(),
+            schemas: plan.import_schemas.clone(),
+            resolved_calls: plan.resolved_calls.clone(),
+            registry_slot_to_vm_slot: plan
+                .registry_slots
+                .iter()
+                .enumerate()
+                .map(|(vm_slot, registry_slot)| (*registry_slot, vm_slot as u16))
+                .collect(),
+            installed_schemas: plan.registry_schemas.clone(),
+        });
         if let Some(composition) = self.standard_composition.as_ref() {
             vm.host.standard_composition = Some(Arc::clone(composition));
         }
@@ -1797,6 +1833,77 @@ impl HostFunctionRegistry {
             && self.registry_generation.load(Ordering::Relaxed) == plan.registry_generation
     }
 
+    /// Resolves one import's registry entry under its full (or legacy) identity.
+    ///
+    /// A full catalog schema resolves through `catalog_by_schema` only. A
+    /// schema-less import resolves by name, which is only unambiguous when the
+    /// registry holds no catalog overload of the same name and arity; otherwise
+    /// the call site must carry the full identity.
+    fn resolve_import_registry_slot(
+        &self,
+        import: &HostImport,
+        import_schema: Option<&HostImportSchema>,
+    ) -> VmResult<u16> {
+        let registry_slot = if let Some(schema) = import_schema {
+            if schema.name != import.name || schema.arity() != usize::from(import.arity) {
+                return Err(VmError::HostError(format!(
+                    "host import '{}' does not match its full catalog schema",
+                    import.name
+                )));
+            }
+            self.catalog_by_schema
+                .get(schema)
+                .copied()
+                .ok_or_else(|| VmError::UnboundImport(import.name.clone()))?
+        } else {
+            let catalog_candidates = self
+                .catalog_by_schema
+                .keys()
+                .filter(|schema| {
+                    schema.name == import.name && schema.arity() == usize::from(import.arity)
+                })
+                .count();
+            if catalog_candidates > 0 {
+                return Err(VmError::HostError(format!(
+                    "host import '{}' has {} catalog overloads; full schema and fingerprint are required",
+                    import.name, catalog_candidates
+                )));
+            }
+            self.by_name
+                .get(&import.name)
+                .copied()
+                .ok_or_else(|| VmError::UnboundImport(import.name.clone()))?
+        };
+        let entry = self
+            .entries
+            .get(registry_slot as usize)
+            .ok_or(VmError::InvalidCall(registry_slot))?;
+        if !self.allow_default_host_capabilities
+            && !self.capability_profile.allows_host_import(&import.name)
+        {
+            return Err(VmError::HostError(format!(
+                "capability profile does not allow host import '{}'",
+                import.name
+            )));
+        }
+        if entry.arity != import.arity {
+            return Err(VmError::InvalidCallArity {
+                import: import.name.clone(),
+                expected: entry.arity,
+                got: import.arity,
+            });
+        }
+        if let Some(schema) = import_schema
+            && entry.schema.as_ref() != Some(schema)
+        {
+            return Err(VmError::HostError(format!(
+                "host registry schema for '{}' does not match the full call-site identity",
+                import.name
+            )));
+        }
+        Ok(registry_slot)
+    }
+
     fn plan_for_imports(
         &self,
         imports: &[HostImport],
@@ -1819,64 +1926,8 @@ impl HostFunctionRegistry {
         let mut resolved_calls = Vec::with_capacity(imports.len());
 
         for (import, import_schema) in imports.iter().zip(import_schemas.iter()) {
-            let registry_slot = if let Some(schema) = import_schema {
-                if schema.name != import.name || schema.arity() != usize::from(import.arity) {
-                    return Err(VmError::HostError(format!(
-                        "host import '{}' does not match its full catalog schema",
-                        import.name
-                    )));
-                }
-                self.catalog_by_schema
-                    .get(schema)
-                    .copied()
-                    .ok_or_else(|| VmError::UnboundImport(import.name.clone()))?
-            } else {
-                let catalog_candidates = self
-                    .catalog_by_schema
-                    .keys()
-                    .filter(|schema| {
-                        schema.name == import.name && schema.arity() == usize::from(import.arity)
-                    })
-                    .count();
-                if catalog_candidates > 0 {
-                    return Err(VmError::HostError(format!(
-                        "host import '{}' has {} catalog overloads; full schema and fingerprint are required",
-                        import.name, catalog_candidates
-                    )));
-                }
-                self.by_name
-                    .get(&import.name)
-                    .copied()
-                    .ok_or_else(|| VmError::UnboundImport(import.name.clone()))?
-            };
-            let entry = self
-                .entries
-                .get(registry_slot as usize)
-                .ok_or(VmError::InvalidCall(registry_slot))?;
-            if !self.allow_default_host_capabilities
-                && !self.capability_profile.allows_host_import(&import.name)
-            {
-                return Err(VmError::HostError(format!(
-                    "capability profile does not allow host import '{}'",
-                    import.name
-                )));
-            }
-            if entry.arity != import.arity {
-                return Err(VmError::InvalidCallArity {
-                    import: import.name.clone(),
-                    expected: entry.arity,
-                    got: import.arity,
-                });
-            }
-            if let Some(schema) = import_schema
-                && entry.schema.as_ref() != Some(schema)
-            {
-                return Err(VmError::HostError(format!(
-                    "host registry schema for '{}' does not match the full call-site identity",
-                    import.name
-                )));
-            }
-
+            let registry_slot =
+                self.resolve_import_registry_slot(import, import_schema.as_ref())?;
             let vm_slot = if let Some(&existing) = registry_slot_to_vm_slot.get(&registry_slot) {
                 existing
             } else {
@@ -1972,51 +2023,9 @@ impl HostFunctionRegistry {
         }
 
         vm.host.host_functions.reserve(plan.registry_slots.len());
-        for &registry_slot in &plan.registry_slots {
-            let entry = self
-                .entries
-                .get(registry_slot as usize)
-                .ok_or(VmError::InvalidCall(registry_slot))?;
-            match &entry.kind {
-                RegistryEntryKind::Factory(factory) => {
-                    vm.register_function(factory());
-                }
-                RegistryEntryKind::Static(function) => {
-                    vm.register_static_function(*function);
-                }
-                RegistryEntryKind::StackFactory(factory) => {
-                    vm.register_stack_function(factory());
-                }
-                RegistryEntryKind::StackStatic(function) => {
-                    vm.register_static_stack_function(*function);
-                }
-                RegistryEntryKind::ArgsFactory(factory) => {
-                    vm.register_args_function(factory());
-                }
-                RegistryEntryKind::ArgsStatic(function) => {
-                    vm.register_static_args_function(*function);
-                }
-                RegistryEntryKind::ArgsStaticNonYielding(function) => {
-                    vm.register_static_non_yielding_args_function(*function);
-                }
-                RegistryEntryKind::OwnedFactory(factory) => {
-                    let function = factory(OwnedHostContext { registry: self });
-                    let function: Box<dyn HostOwnedFunction> = match entry.schema.as_ref() {
-                        Some(schema) if schema_requires_guard(schema) => {
-                            Box::new(GuardedOwnedHostFunction {
-                                inner: function,
-                                schema: schema.clone(),
-                            })
-                        }
-                        _ => function,
-                    };
-                    vm.register_owned_function(function);
-                }
-            }
-            let host_slot = vm.host.host_function_schemas.len() - 1;
-            if let Some(schema) = vm.host.host_function_schemas.get_mut(host_slot) {
-                *schema = plan.registry_schemas.get(host_slot).cloned().flatten();
-            }
+        for (offset, &registry_slot) in plan.registry_slots.iter().enumerate() {
+            let schema = plan.registry_schemas.get(offset).cloned().flatten();
+            self.register_plan_entry(vm, registry_slot, schema)?;
         }
         vm.set_default_host_fallback_enabled(false);
         vm.host.named_struct_schemas = Arc::clone(&self.named_struct_schemas);
@@ -2025,6 +2034,180 @@ impl HostFunctionRegistry {
         vm.host.allowed_host_function_slots = plan.allowed_host_function_slots.clone();
         vm.host.allow_default_host_capabilities = plan.allow_default_host_capabilities;
         vm.install_resolved_calls(plan.resolved_calls.clone())?;
+        Ok(())
+    }
+
+    /// Registers one registry entry at the next positional host slot and
+    /// attaches the plan's catalog schema to it.
+    fn register_plan_entry(
+        &self,
+        vm: &mut Vm,
+        registry_slot: u16,
+        schema: Option<HostImportSchema>,
+    ) -> VmResult<()> {
+        let entry = self
+            .entries
+            .get(registry_slot as usize)
+            .ok_or(VmError::InvalidCall(registry_slot))?;
+        match &entry.kind {
+            RegistryEntryKind::Factory(factory) => {
+                vm.register_function(factory());
+            }
+            RegistryEntryKind::Static(function) => {
+                vm.register_static_function(*function);
+            }
+            RegistryEntryKind::StackFactory(factory) => {
+                vm.register_stack_function(factory());
+            }
+            RegistryEntryKind::StackStatic(function) => {
+                vm.register_static_stack_function(*function);
+            }
+            RegistryEntryKind::ArgsFactory(factory) => {
+                vm.register_args_function(factory());
+            }
+            RegistryEntryKind::ArgsStatic(function) => {
+                vm.register_static_args_function(*function);
+            }
+            RegistryEntryKind::ArgsStaticNonYielding(function) => {
+                vm.register_static_non_yielding_args_function(*function);
+            }
+            RegistryEntryKind::OwnedFactory(factory) => {
+                let function = factory(OwnedHostContext { registry: self });
+                let function: Box<dyn HostOwnedFunction> = match entry.schema.as_ref() {
+                    Some(schema) if schema_requires_guard(schema) => {
+                        Box::new(GuardedOwnedHostFunction {
+                            inner: function,
+                            schema: schema.clone(),
+                        })
+                    }
+                    _ => function,
+                };
+                vm.register_owned_function(function);
+            }
+        }
+        let host_slot = vm.host.host_function_schemas.len() - 1;
+        if let Some(slot) = vm.host.host_function_schemas.get_mut(host_slot) {
+            *slot = schema;
+        }
+        Ok(())
+    }
+
+    /// Binds imports that an append added after this registry already bound
+    /// `vm` positionally.
+    ///
+    /// Only the appended suffix is planned: the already-bound prefix keeps the
+    /// registry entries and resolved slots it was bound to. That matters because
+    /// an append can simultaneously upgrade a legacy import's program-side
+    /// schema and append new imports; re-planning the whole table would re-resolve
+    /// the upgraded slot through `catalog_by_schema` only, which a registry that
+    /// bound it by name cannot satisfy (`plan_for_imports` refuses a schema-less
+    /// bind when any catalog overload exists), turning an already-bound import
+    /// into `UnboundImport`.
+    ///
+    /// The installed host table may have grown past the prefix (a host handler
+    /// or embedder registering directly), but the prefix's own slots must still
+    /// hold exactly what this registry bound: same program prefix imports, no
+    /// bound schema identity changed by an append (only the legacy missing side
+    /// may be strengthened), and the recorded installed prefix schemas
+    /// unchanged. New imports register strictly after the current table, so no
+    /// live slot is ever rebound.
+    pub(super) fn extend_vm_bindings(&self, vm: &mut Vm) -> VmResult<()> {
+        let prefix = vm.host.bound_import_prefix.clone().ok_or_else(|| {
+            VmError::HostError(
+                "host binding extension has no recorded bound import prefix".to_string(),
+            )
+        })?;
+        let imports = vm.program.imports.clone();
+        let schemas = normalize_import_schemas(&imports, &vm.program.host_import_schemas)?;
+        let parent_len = prefix.imports.len();
+        if imports.len() < parent_len || imports[..parent_len] != prefix.imports[..] {
+            return Err(VmError::HostError(
+                "host binding extension no longer matches the bound host import prefix".to_string(),
+            ));
+        }
+        // A bound schema identity may only be strengthened from the legacy
+        // missing side; anything else means the prefix was re-derived.
+        for (bound, merged) in prefix.schemas.iter().zip(schemas.iter()) {
+            if let Some(bound_schema) = bound
+                && merged.as_ref() != Some(bound_schema)
+            {
+                return Err(VmError::HostError(format!(
+                    "host binding extension changes the full identity of the bound import '{}'",
+                    bound_schema.name
+                )));
+            }
+        }
+        let installed = prefix.installed_schemas.len();
+        if vm.host.host_functions.len() < installed
+            || vm.host.host_function_schemas[..installed] != prefix.installed_schemas[..]
+        {
+            return Err(VmError::HostError(
+                "host binding extension does not match the installed host table prefix".to_string(),
+            ));
+        }
+
+        // Resolve the whole suffix before mutating the VM. Any resolution
+        // failure (unbound import, arity/schema mismatch, capability) must
+        // leave the host table, the resolved call cache and the retained
+        // prefix untouched, so a retry after fixing the registry plans the same
+        // suffix again instead of treating the imports registered by the failed
+        // attempt as embedder growth and appending them twice.
+        let mut registry_slot_to_vm_slot = prefix.registry_slot_to_vm_slot.clone();
+        let mut resolved_calls = prefix.resolved_calls.clone();
+        let mut next_vm_slot = vm.host.host_functions.len();
+        let mut pending = Vec::new();
+        for (import, merged) in imports[parent_len..]
+            .iter()
+            .zip(schemas[parent_len..].iter())
+        {
+            let registry_slot = self.resolve_import_registry_slot(import, merged.as_ref())?;
+            if let Some(&vm_slot) = registry_slot_to_vm_slot.get(&registry_slot) {
+                resolved_calls.push(vm_slot);
+                continue;
+            }
+            let vm_slot = u16::try_from(next_vm_slot).map_err(|_| {
+                VmError::HostError("host function table exceeds its slot space".to_string())
+            })?;
+            let entry_schema = self
+                .entries
+                .get(usize::from(registry_slot))
+                .and_then(|entry| entry.schema.clone());
+            registry_slot_to_vm_slot.insert(registry_slot, vm_slot);
+            resolved_calls.push(vm_slot);
+            pending.push((registry_slot, entry_schema));
+            next_vm_slot += 1;
+        }
+
+        // Every suffix import resolved; registration is the only remaining
+        // step and it cannot fail per entry beyond the registry lookups the
+        // resolution above already performed.
+        vm.host.host_functions.reserve(pending.len());
+        for (registry_slot, entry_schema) in pending {
+            self.register_plan_entry(vm, registry_slot, entry_schema)?;
+        }
+
+        let allowed_host_function_slots = imports
+            .iter()
+            .zip(resolved_calls.iter().copied())
+            .filter_map(|(import, vm_slot)| {
+                self.capability_profile
+                    .allows_host_import(&import.name)
+                    .then_some(vm_slot)
+            })
+            .collect::<Vec<_>>();
+        vm.host.allowed_builtin_calls = self.allowed_builtin_calls.as_ref().clone();
+        vm.host.allow_default_builtin_capabilities = self.allow_default_builtin_capabilities;
+        vm.host.allowed_host_function_slots = allowed_host_function_slots;
+        vm.host.allow_default_host_capabilities = self.allow_default_host_capabilities;
+        vm.install_resolved_calls(resolved_calls.clone())?;
+        // Advance the retained prefix so a later append composes with this one.
+        vm.host.bound_import_prefix = Some(BoundImportPrefix {
+            imports,
+            schemas,
+            resolved_calls,
+            registry_slot_to_vm_slot,
+            installed_schemas: vm.host.host_function_schemas.clone(),
+        });
         Ok(())
     }
 }
@@ -3459,7 +3642,69 @@ impl Vm {
         }
     }
 
+    /// Runs one host call and keeps the dispatch-boundary markers exact.
+    ///
+    /// Two markers describe the boundary of a host body:
+    ///
+    /// * `instance.host_dispatch_depth` — a *stack-detached* host body is
+    ///   running (`Dynamic`/`Static` and owned dispatch). Its call operands no
+    ///   longer alias the live operand stack, so the fragment seam may admit a
+    ///   nested entry here.
+    /// * `instance.host_borrow_depth` — a host body holds a live borrow of the
+    ///   operand stack (builtin raw-stack composition, `StackDynamic`/
+    ///   `StackStatic` dispatch). Re-entering the VM there would alias that
+    ///   slice, so the seam must reject it.
+    ///
+    /// The per-dispatch helpers raise and lower the right marker; this wrapper
+    /// only restores both to their entry values, which makes the boundary
+    /// panic-safe without turning a host panic into an error. The unwind is
+    /// re-raised unchanged (the established host-panic contract) with the
+    /// markers cleared first, so a reset or a later admission check cannot
+    /// mistake a dead run for a live dispatch.
     pub(super) fn execute_host_call(
+        &mut self,
+        index: u16,
+        argc_u8: u8,
+        call_ip: usize,
+    ) -> VmResult<HostCallExecOutcome> {
+        let saved_dispatch_depth = self.instance.host_dispatch_depth;
+        let saved_borrow_depth = self.instance.host_borrow_depth;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_host_call_inner(index, argc_u8, call_ip)
+        }));
+        self.instance.host_dispatch_depth = saved_dispatch_depth;
+        self.instance.host_borrow_depth = saved_borrow_depth;
+        match outcome {
+            Ok(outcome) => outcome,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Runs `body` with the stack-detached dispatch marker raised.
+    ///
+    /// Only dispatch whose call operands were moved off (or out of) the live
+    /// operand stack may use this: a host body running here is allowed to
+    /// append a fragment and invoke it on the same VM.
+    fn with_detached_host_dispatch<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        self.instance.host_dispatch_depth = self.instance.host_dispatch_depth.saturating_add(1);
+        let result = body(self);
+        self.instance.host_dispatch_depth = self.instance.host_dispatch_depth.saturating_sub(1);
+        result
+    }
+
+    /// Runs `body` with the live operand-stack borrow marker raised.
+    ///
+    /// The host body is reading a slice borrowed from `instance.stack`; a
+    /// nested run would push/truncate that vector under the slice. The marker
+    /// makes the fragment seam reject re-entry instead of aliasing it.
+    fn with_borrowed_host_dispatch<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        self.instance.host_borrow_depth = self.instance.host_borrow_depth.saturating_add(1);
+        let result = body(self);
+        self.instance.host_borrow_depth = self.instance.host_borrow_depth.saturating_sub(1);
+        result
+    }
+
+    fn execute_host_call_inner(
         &mut self,
         index: u16,
         argc_u8: u8,
@@ -3686,14 +3931,13 @@ impl Vm {
             VmError::HostError("standard surface composition is not installed".to_string())
         })?;
         // Standard dispatch reads arguments from the current stack tail while mutating the VM.
-        // The composition must not mutate `self.instance.stack` until this borrowed slice is consumed.
-        let outcome = unsafe {
-            let args = std::slice::from_raw_parts_mut(
-                self.instance.stack.as_mut_ptr().add(arg_start),
-                argc,
-            );
-            composition.execute_builtin_call(self, builtin, args)
-        }?;
+        // The composition must not mutate `self.instance.stack` until this borrowed slice is consumed,
+        // so the boundary is marked non-reentrant: a nested fragment entry here is rejected.
+        let outcome = self.with_borrowed_host_dispatch(|vm| unsafe {
+            let args =
+                std::slice::from_raw_parts_mut(vm.instance.stack.as_mut_ptr().add(arg_start), argc);
+            composition.execute_builtin_call(vm, builtin, args)
+        })?;
 
         match outcome {
             CallOutcome::Return(values) => {
@@ -4130,11 +4374,15 @@ impl Vm {
                 .host_functions
                 .get_mut(resolved_index as usize)
                 .ok_or(VmError::InvalidCall(resolved_index))? as *mut VmHostFunction;
-        let outcome = unsafe {
+        // `Dynamic`/`Static` dispatch moved the caller's operand stack into
+        // `saved_stack`, so the argument slice no longer aliases the live
+        // stack. That makes this a legal re-entry boundary for the fragment
+        // seam: a host body may append a fragment and run it on this VM.
+        let outcome = self.with_detached_host_dispatch(|vm| unsafe {
             let args = &saved_stack[arg_start..];
             match &mut *function_ptr {
-                VmHostFunction::Dynamic(function) => function.call(self, args),
-                VmHostFunction::Static(function) => function(self, args),
+                VmHostFunction::Dynamic(function) => function.call(vm, args),
+                VmHostFunction::Static(function) => function(vm, args),
                 VmHostFunction::StackDynamic(_)
                 | VmHostFunction::StackStatic(_)
                 | VmHostFunction::ArgsDynamic(_)
@@ -4142,7 +4390,7 @@ impl Vm {
                 | VmHostFunction::ArgsStaticNonYielding(_)
                 | VmHostFunction::OwnedDynamic(_) => unreachable!(),
             }
-        };
+        });
         self.instance.call_depth = self.instance.call_depth.saturating_sub(1);
 
         let mut host_stack = std::mem::take(&mut self.instance.stack);
@@ -4300,8 +4548,16 @@ impl Vm {
         let args = saved_stack.split_off(arg_start);
         let (call_result, untaken) = {
             let mut call = OwnedHostCall::new(self, args);
+            // Owned dispatch drained the operands into the call, so the host
+            // body can re-enter the VM: the fragment seam admits a nested entry
+            // here. The marker is raised and lowered around the call itself,
+            // with the local `catch_unwind` keeping it exact on a panic.
+            call.vm().instance.host_dispatch_depth =
+                call.vm().instance.host_dispatch_depth.saturating_add(1);
             let call_result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| function.call(&mut call)));
+            call.vm().instance.host_dispatch_depth =
+                call.vm().instance.host_dispatch_depth.saturating_sub(1);
             let depth = call.vm().instance.call_depth;
             call.vm().instance.call_depth = depth.saturating_sub(1);
             // Values not taken by the host are kept for every failure path —
@@ -4558,13 +4814,12 @@ impl Vm {
                 .ok_or(VmError::InvalidCall(resolved_index))? as *mut VmHostFunction;
         // Stack-borrowed host functions opt into the same raw stack-tail borrowing model used
         // by builtin dispatch. They must not re-enter the VM or otherwise mutate `self.instance.stack`
-        // while the borrowed slice is alive.
-        let outcome = unsafe {
-            let args =
-                std::slice::from_raw_parts(self.instance.stack.as_ptr().add(arg_start), argc);
+        // while the borrowed slice is alive, which the boundary marker enforces as a typed rejection.
+        let outcome = self.with_borrowed_host_dispatch(|vm| unsafe {
+            let args = std::slice::from_raw_parts(vm.instance.stack.as_ptr().add(arg_start), argc);
             match &mut *function_ptr {
-                VmHostFunction::StackDynamic(function) => function.call(self, args),
-                VmHostFunction::StackStatic(function) => function(self, args),
+                VmHostFunction::StackDynamic(function) => function.call(vm, args),
+                VmHostFunction::StackStatic(function) => function(vm, args),
                 VmHostFunction::Dynamic(_)
                 | VmHostFunction::Static(_)
                 | VmHostFunction::ArgsDynamic(_)
@@ -4572,7 +4827,7 @@ impl Vm {
                 | VmHostFunction::ArgsStaticNonYielding(_)
                 | VmHostFunction::OwnedDynamic(_) => unreachable!(),
             }
-        };
+        });
         self.instance.call_depth = self.instance.call_depth.saturating_sub(1);
         let outcome = outcome?;
 
@@ -4770,6 +5025,12 @@ impl Vm {
         }
 
         let use_legacy_order = self.host.host_function_symbols.is_empty();
+        if use_legacy_order && let Some(registry) = self.host.bound_registry.clone() {
+            // A plan-bound table is positional and append-only. The retained
+            // registry extends the prefix it bound with whatever this append
+            // added, and refuses a table that is no longer exactly that prefix.
+            return registry.extend_vm_bindings(self);
+        }
         let mut resolved = Vec::with_capacity(self.program.imports.len());
         let imports = self.program.imports.clone();
         for (index, import) in imports.iter().enumerate() {

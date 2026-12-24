@@ -78,7 +78,9 @@ impl Vm {
 
         clear_bridge_error();
         unsafe { crate::vm::native::prepare_for_execution() };
+        self.engine.native_entry_depth = self.engine.native_entry_depth.saturating_add(1);
         let status = unsafe { entry(self as *mut Vm) };
+        self.engine.native_entry_depth = self.engine.native_entry_depth.saturating_sub(1);
         self.engine.aot_exec_count = self.engine.aot_exec_count.saturating_add(1);
 
         match status {

@@ -22,7 +22,7 @@ mod host_call_resolve;
 mod host_conversion;
 pub mod ir;
 mod lifetime;
-mod linker;
+pub(crate) mod linker;
 mod logical_boundary;
 mod materialization;
 mod modules;

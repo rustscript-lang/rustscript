@@ -439,6 +439,10 @@ pub(super) fn abandoned(
         .take(frame_count)
         .filter(|frame| frame.prototype_id.is_some())
         .count()
+        // Each live fragment-entry level reserves one extra map-iterator index
+        // (see `Vm::sync_call_depth`); without this the active frame's own
+        // iterators would be classified as discarded.
+        .saturating_add(vm.instance.fragment_call_depth)
         .saturating_add(1);
     for (depth, iterators) in vm.instance.map_iterators.iter().enumerate() {
         for iterator in iterators.iter().flatten() {
