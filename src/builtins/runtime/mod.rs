@@ -224,10 +224,17 @@ pub(crate) fn execute_builtin_call(
         BuiltinFunction::TypeOf => {
             core::builtin_type_of(args).map(IntoBuiltinCallOutcome::into_builtin_call_outcome)
         }
-        BuiltinFunction::Assert => core::builtin_assert(args).map(|()| {
-            // Successful asserts are control checks, not value-producing expressions.
-            BuiltinCallOutcome::Return(return_none())
-        }),
+        BuiltinFunction::Assert => core::builtin_assert(args)
+            .map(|()| {
+                // Successful asserts are control checks, not value-producing expressions.
+                BuiltinCallOutcome::Return(return_none())
+            })
+            .map_err(|error| match error {
+                VmError::HostError(message) => {
+                    VmError::HostError(format!("{message} at ip {}", vm.instance.ip))
+                }
+                other => other,
+            }),
         _ => execute_namespaced_builtin_call(vm, builtin, args),
     }
 }
