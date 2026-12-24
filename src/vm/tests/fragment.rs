@@ -323,39 +323,56 @@ fn fragment_append_fails_closed() {
         .expect_err("bad jump must reject");
     assert_eq!(error, AppendError::InvalidJumpTarget { target: 100 });
 
-    // A fragment host-call index that would collide with the builtin range
-    // is rejected instead of being silently reinterpreted.
-    let mut parent_code = BytecodeBuilder::new();
-    parent_code.ret();
-    let imports = (0..16)
-        .map(|index| HostImport {
-            name: format!("frag::import{index}"),
-            arity: 0,
-            return_type: ValueType::Int,
-        })
-        .collect::<Vec<_>>();
-    let parent = Program::with_imports_and_debug(Vec::new(), parent_code.finish(), imports, None)
-        .with_optional_host_import_schemas(vec![None; 16]);
+    // A fragment call that names an import slot its own table does not declare
+    // is rejected instead of being shifted onto an unrelated slot.
     let mut fragment_code = BytecodeBuilder::new();
-    fragment_code.call(0xFF80, 0);
+    fragment_code.call(1, 0);
     fragment_code.ret();
-    let error = parent
+    let error = base
         .append_fragment(
             Program::with_imports_and_debug(
                 Vec::new(),
                 fragment_code.finish(),
-                vec![HostImport {
-                    name: "frag::late".to_owned(),
-                    arity: 0,
-                    return_type: ValueType::Int,
-                }],
+                vec![int_import("frag::only")],
                 None,
             ),
             0,
             None,
             &FragmentBudget::default(),
         )
-        .expect_err("collision must reject");
+        .expect_err("out-of-table call must reject");
+    assert_eq!(error, AppendError::InvalidHostImport(1));
+
+    // A merged import table that would push a slot into the builtin
+    // call-index range is rejected rather than silently reinterpreting the
+    // call.
+    let builtin_base = 0xFF8Cusize;
+    let mut parent_code = BytecodeBuilder::new();
+    parent_code.ret();
+    let imports = (0..builtin_base)
+        .map(|index| HostImport {
+            name: format!("frag::import{index}"),
+            arity: 0,
+            return_type: ValueType::Int,
+        })
+        .collect::<Vec<_>>();
+    let parent = Program::with_imports_and_debug(Vec::new(), parent_code.finish(), imports, None);
+    let mut fragment_code = BytecodeBuilder::new();
+    fragment_code.call(0, 0);
+    fragment_code.ret();
+    let error = parent
+        .append_fragment(
+            Program::with_imports_and_debug(
+                Vec::new(),
+                fragment_code.finish(),
+                vec![int_import("frag::late")],
+                None,
+            ),
+            0,
+            None,
+            &FragmentBudget::default(),
+        )
+        .expect_err("slot collision must reject");
     assert!(matches!(error, AppendError::IndexOverflow { .. }));
 }
 
@@ -634,7 +651,7 @@ fn fragment_program_is_not_serializable() {
 // hand-placed frame stack.
 // ---------------------------------------------------------------------------
 
-use crate::vm::host::{CallOutcome, CallReturn, HostFunction};
+use crate::vm::host::{CallOutcome, CallReturn, HostFunction, HostFunctionRegistry};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Everything the fragment seam promises to restore around a nested entry.
@@ -2200,4 +2217,601 @@ fn append_unifies_compiled_declared_types_across_shifted_ranks() {
             .any(|key| key.starts_with("__guest_type_append_"))
     );
     assert_provenance_matches_decls(&merged.program);
+}
+
+// ---------------------------------------------------------------------------
+// Import adoption: append-time host-import dedupe by name
+// ---------------------------------------------------------------------------
+
+struct ConstantIntHost(Value);
+
+impl HostFunction for ConstantIntHost {
+    fn call(&mut self, _vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+        Ok(CallOutcome::Return(CallReturn::one(self.0.clone())))
+    }
+}
+
+fn int_import(name: &str) -> HostImport {
+    HostImport {
+        name: name.to_owned(),
+        arity: 0,
+        return_type: ValueType::Int,
+    }
+}
+
+/// A VM bound the way frontends bind: one `HostFunctionRegistry` plan over the
+/// program's imports, registered positionally (`host_function_symbols` stays
+/// empty).
+fn registry_bound_vm(names: &[&str]) -> Vm {
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.ret();
+    let imports = names
+        .iter()
+        .map(|name| int_import(name))
+        .collect::<Vec<_>>();
+    let mut registry = HostFunctionRegistry::new();
+    for (value, name) in names.iter().enumerate() {
+        registry.register(*name, 0, move || {
+            Box::new(ConstantIntHost(Value::Int(value as i64)))
+        });
+    }
+    let mut vm = Vm::new(Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        imports,
+        None,
+    ));
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+    vm
+}
+
+#[test]
+fn fragment_append_adopts_parent_imports_by_name() {
+    let mut vm = registry_bound_vm(&["frag::alpha", "frag::beta"]);
+    assert_eq!(vm.program.imports.len(), 2);
+    assert!(
+        vm.host.host_function_symbols.is_empty(),
+        "plan binding registers positionally"
+    );
+    let parent_imports = vm.program.imports.clone();
+
+    // The fragment names only imports the parent already declares.
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.call(1, 0);
+    code.add();
+    code.ret();
+    let fragment = Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![int_import("frag::alpha"), int_import("frag::beta")],
+        None,
+    );
+    let budget = vm.fragment_budget();
+    let appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("dup"), &budget)
+        .expect("append");
+    assert_eq!(
+        appended.program.imports, parent_imports,
+        "every fragment import is adopted by name"
+    );
+    let entry = vm.install_appended_program(appended).expect("install");
+    let value = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect("a same-VM fragment run resolves adopted slots");
+    assert_eq!(value, Value::Int(1), "alpha + beta with alpha=0, beta=1");
+}
+
+#[test]
+fn fragment_append_adopts_and_extends_mixed_imports() {
+    // A registry that knows all three names, but the parent imports only two.
+    let parent_program = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha"), int_import("frag::beta")],
+            None,
+        )
+        .with_local_count(0)
+    };
+    let mut registry = HostFunctionRegistry::new();
+    for (value, name) in ["frag::alpha", "frag::beta", "frag::gamma"]
+        .iter()
+        .enumerate()
+    {
+        registry.register(*name, 0, move || {
+            Box::new(ConstantIntHost(Value::Int(value as i64)))
+        });
+    }
+    let mut vm = Vm::new(parent_program);
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+    assert_eq!(vm.program.imports.len(), 2);
+    assert_eq!(vm.host.host_functions.len(), 2);
+    assert!(vm.host.host_function_symbols.is_empty());
+
+    // alpha is a duplicate, gamma is new.
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.call(1, 0);
+    code.add();
+    code.ret();
+    let fragment = Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![int_import("frag::alpha"), int_import("frag::gamma")],
+        None,
+    );
+    let budget = vm.fragment_budget();
+    let appended = vm
+        .program
+        .append_fragment(fragment, 0, Some("mixed"), &budget)
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(
+        merged.imports,
+        vec![
+            int_import("frag::alpha"),
+            int_import("frag::beta"),
+            int_import("frag::gamma"),
+        ],
+        "alpha adopts slot 0 and gamma is appended at slot 2"
+    );
+    assert!(
+        merged.host_import_schemas().is_empty(),
+        "legacy programs keep the empty schema table"
+    );
+    let entry = vm.install_appended_program(appended).expect("install");
+    assert_eq!(
+        vm.host.host_functions.len(),
+        2,
+        "installing alone registers nothing"
+    );
+    let value = vm
+        .call_fragment_entry(entry.prototype_id, &[])
+        .expect("the retained registry binds the appended slot");
+    assert_eq!(
+        value,
+        Value::Int(2),
+        "alpha was reused (0) and gamma was bound from the registry (2)"
+    );
+    assert_eq!(
+        vm.host.host_functions.len(),
+        3,
+        "one new positional slot was registered"
+    );
+}
+
+#[test]
+fn fragment_adopted_import_relocates_calls_and_host_import_targets() {
+    // Parent: alpha at slot 0, beta at slot 1.
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha"), int_import("frag::beta")],
+            None,
+        )
+    };
+    // Fragment declares only beta and both calls it and targets it through a
+    // prototype, so both relocation paths must land on slot 1.
+    let mut code = BytecodeBuilder::new();
+    code.call(0, 0);
+    code.ret();
+    let fragment = Program::with_imports_and_debug(
+        Vec::new(),
+        code.finish(),
+        vec![int_import("frag::beta")],
+        None,
+    )
+    .with_callable_metadata(
+        Vec::new(),
+        vec![CallablePrototype {
+            kind: CallableKind::FunctionItem,
+            target: CallableTarget::HostImport(0),
+            arity: 0,
+            frame_local_count: 0,
+            parameter_slots: Vec::new(),
+            capture_source_slots: Vec::new(),
+            capture_slots: Vec::new(),
+            capture_modes: Vec::new(),
+            self_slot: None,
+            schema: None,
+        }],
+        vec![FunctionRegion {
+            start_ip: 0,
+            end_ip: 5,
+            prototype_id: None,
+        }],
+        Vec::new(),
+    );
+    let appended = parent
+        .append_fragment(fragment, 0, Some("adopt"), &FragmentBudget::default())
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(
+        merged.imports, parent.imports,
+        "beta adopts the parent slot"
+    );
+    let ops = decoded_operands(merged, appended.entry.code.clone());
+    assert_eq!(ops[0].0, OpCode::Call as u8);
+    assert_eq!(ops[0].1[0], 1, "the Call operand names the adopted slot");
+    assert_eq!(
+        merged.callable_prototypes[parent.callable_prototypes.len()].target,
+        CallableTarget::HostImport(1),
+        "the prototype target names the adopted slot"
+    );
+}
+
+#[test]
+fn fragment_append_keeps_schema_alignment_for_adopted_imports() {
+    let catalog = catalog();
+    let alpha_schema = crate::catalog_import_schemas(&catalog, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+    let beta_schema = crate::catalog_import_schemas(&catalog, "frag::beta")
+        .into_iter()
+        .next()
+        .expect("beta schema");
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha"), int_import("frag::beta")],
+            None,
+        )
+        .with_optional_host_import_schemas(vec![Some(alpha_schema.clone()), Some(beta_schema)])
+    };
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha")],
+            None,
+        )
+        .with_optional_host_import_schemas(vec![Some(alpha_schema)])
+    };
+    let appended = parent
+        .append_fragment(fragment, 0, Some("schema"), &FragmentBudget::default())
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(merged.imports, parent.imports);
+    assert_eq!(
+        merged.host_import_schemas().len(),
+        merged.imports.len(),
+        "the schema table stays aligned with the import table"
+    );
+    assert!(merged.host_import_schemas().iter().all(Option::is_some));
+}
+
+#[test]
+fn fragment_append_upgrades_legacy_identity_from_the_fragment_schema() {
+    let catalog = catalog();
+    let alpha_schema = crate::catalog_import_schemas(&catalog, "frag::alpha")
+        .into_iter()
+        .next()
+        .expect("alpha schema");
+    // Parent is a legacy program: imports, no schema table.
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha")],
+            None,
+        )
+    };
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha")],
+            None,
+        )
+        .with_optional_host_import_schemas(vec![Some(alpha_schema.clone())])
+    };
+    let appended = parent
+        .append_fragment(fragment, 0, Some("upgrade"), &FragmentBudget::default())
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(merged.imports, parent.imports, "the slot is adopted");
+    assert_eq!(
+        merged.host_import_schemas(),
+        &[Some(alpha_schema)],
+        "the fragment's full identity is stitched onto the legacy slot"
+    );
+}
+
+#[test]
+fn fragment_append_legacy_empty_schemas_stay_empty() {
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha")],
+            None,
+        )
+    };
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha")],
+            None,
+        )
+    };
+    let appended = parent
+        .append_fragment(fragment, 0, Some("legacy"), &FragmentBudget::default())
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(merged.imports, parent.imports);
+    assert!(
+        merged.host_import_schemas().is_empty(),
+        "two legacy sides keep the empty legacy representation"
+    );
+}
+
+#[test]
+fn fragment_append_repeatedly_adopts_without_table_growth() {
+    let mut vm = registry_bound_vm(&["frag::alpha", "frag::beta"]);
+    let fragment = || {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.call(1, 0);
+        code.add();
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![int_import("frag::alpha"), int_import("frag::beta")],
+            None,
+        )
+    };
+    let budget = vm.fragment_budget();
+    let first = vm
+        .program
+        .append_fragment(fragment(), 0, Some("first"), &budget)
+        .expect("first append");
+    assert_eq!(first.program.imports.len(), 2);
+    let first_entry = vm.install_appended_program(first).expect("install first");
+    let value = vm
+        .call_fragment_entry(first_entry.prototype_id, &[])
+        .expect("first run");
+    assert_eq!(value, Value::Int(1));
+
+    // The second append adopts against the *merged* table as well.
+    let budget = vm.fragment_budget();
+    let second = vm
+        .program
+        .append_fragment(fragment(), 0, Some("second"), &budget)
+        .expect("second append");
+    assert_eq!(
+        second.program.imports.len(),
+        2,
+        "a repeated append grows nothing"
+    );
+    let second_entry = vm.install_appended_program(second).expect("install second");
+    let value = vm
+        .call_fragment_entry(second_entry.prototype_id, &[])
+        .expect("second run");
+    assert_eq!(value, Value::Int(1));
+    assert_eq!(vm.host.host_functions.len(), 2);
+}
+
+#[test]
+fn fragment_append_keeps_distinct_slots_for_same_name_different_arity() {
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![HostImport {
+                name: "frag::over".to_owned(),
+                arity: 0,
+                return_type: ValueType::Int,
+            }],
+            None,
+        )
+    };
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![HostImport {
+                name: "frag::over".to_owned(),
+                arity: 1,
+                return_type: ValueType::Int,
+            }],
+            None,
+        )
+    };
+    let appended = parent
+        .append_fragment(fragment, 0, Some("overload"), &FragmentBudget::default())
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(
+        merged.imports.len(),
+        2,
+        "a same-named arity overload keeps its own slot"
+    );
+    assert_eq!(merged.imports[1].arity, 1);
+    let ops = decoded_operands(merged, appended.entry.code.clone());
+    assert_eq!(ops[0].1[0], 1, "the fragment call targets the new slot");
+}
+
+#[test]
+fn fragment_reentrant_entry_resolves_adopted_imports_on_a_bound_vm() {
+    // The measured frontend shape: a plan-bound, positionally registered VM
+    // (empty `host_function_symbols`) whose host dispatch appends a fragment
+    // that only names already-imported hosts.
+    struct AppendRawAndRunHost;
+    impl HostFunction for AppendRawAndRunHost {
+        fn call(&mut self, vm: &mut Vm, _args: &[Value]) -> VmResult<CallOutcome> {
+            let mut code = BytecodeBuilder::new();
+            code.call(0, 0);
+            code.call(1, 0);
+            code.mul();
+            code.ret();
+            let fragment = Program::with_imports_and_debug(
+                Vec::new(),
+                code.finish(),
+                vec![int_import("frag::alpha"), int_import("frag::beta")],
+                None,
+            )
+            .with_local_count(0);
+            let budget = vm.fragment_budget();
+            let appended = vm
+                .program
+                .append_fragment(fragment, 0, Some("eval"), &budget)
+                .map_err(|error| fragment_frame_error(FragmentError::Append(error)))?;
+            let entry = vm
+                .install_appended_program(appended)
+                .map_err(fragment_frame_error)?;
+            let value = vm.call_fragment_entry(entry.prototype_id, &[])?;
+            Ok(CallOutcome::Return(CallReturn::one(value)))
+        }
+    }
+
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![
+                int_import("test::eval_once"),
+                int_import("frag::alpha"),
+                int_import("frag::beta"),
+            ],
+            None,
+        )
+    };
+    let mut registry = HostFunctionRegistry::new();
+    registry.register("frag::alpha", 0, || {
+        Box::new(ConstantIntHost(Value::Int(10)))
+    });
+    registry.register("frag::beta", 0, || Box::new(ConstantIntHost(Value::Int(7))));
+    registry.register("test::eval_once", 0, || Box::new(AppendRawAndRunHost));
+    let mut vm = Vm::new(parent);
+    registry.bind_vm_cached(&mut vm).expect("registry bind");
+    assert!(vm.host.host_function_symbols.is_empty());
+    assert_eq!(vm.run().expect("mid-run fragment entry"), VmStatus::Halted);
+    assert_eq!(vm.program.imports.len(), 3, "nothing was duplicated");
+    assert_eq!(vm.stack(), &[Value::Int(70)]);
+    assert_eq!(vm.host.host_functions.len(), 3);
+}
+
+#[test]
+fn fragment_append_keeps_distinct_slots_for_same_name_different_schema() {
+    // Two catalog overloads of one name with the same arity: a fragment that
+    // imports the other identity than the parent keeps a distinct slot.
+    let mut builder = crate::HostApiBuilder::new();
+    builder.function(crate::HostFunctionSchema::with_return(
+        "frag::over",
+        vec![crate::HostParamSchema::value(
+            "x",
+            crate::HostTypeSchema::Int,
+        )],
+        crate::HostTypeSchema::Int,
+    ));
+    builder.function(crate::HostFunctionSchema::with_return(
+        "frag::over",
+        vec![crate::HostParamSchema::value(
+            "x",
+            crate::HostTypeSchema::String,
+        )],
+        crate::HostTypeSchema::Int,
+    ));
+    let catalog = std::sync::Arc::new(builder.build().expect("overload catalog"));
+    let overloads = crate::catalog_import_schemas(&catalog, "frag::over");
+    assert_eq!(overloads.len(), 2, "two distinct signatures");
+    let int_identity = overloads
+        .iter()
+        .find(|schema| schema.params[0].schema == crate::HostTypeSchema::Int)
+        .cloned()
+        .expect("int overload");
+    let string_identity = overloads
+        .iter()
+        .find(|schema| schema.params[0].schema == crate::HostTypeSchema::String)
+        .cloned()
+        .expect("string overload");
+    let arity = u8::try_from(int_identity.params.len()).expect("arity");
+
+    let parent = {
+        let mut code = BytecodeBuilder::new();
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![HostImport {
+                name: "frag::over".to_owned(),
+                arity,
+                return_type: ValueType::Int,
+            }],
+            None,
+        )
+        .with_optional_host_import_schemas(vec![Some(int_identity)])
+    };
+    let fragment = {
+        let mut code = BytecodeBuilder::new();
+        code.call(0, 0);
+        code.ret();
+        Program::with_imports_and_debug(
+            Vec::new(),
+            code.finish(),
+            vec![HostImport {
+                name: "frag::over".to_owned(),
+                arity,
+                return_type: ValueType::Int,
+            }],
+            None,
+        )
+        .with_optional_host_import_schemas(vec![Some(string_identity.clone())])
+    };
+    let appended = parent
+        .append_fragment(fragment, 0, Some("overload"), &FragmentBudget::default())
+        .expect("append");
+    let merged = &appended.program;
+    assert_eq!(
+        merged.imports.len(),
+        2,
+        "a different catalog identity keeps its own slot"
+    );
+    assert_eq!(
+        merged.host_import_schemas(),
+        &[
+            merged.host_import_schemas()[0].clone(),
+            Some(string_identity)
+        ],
+        "each slot keeps its own identity"
+    );
+    let ops = decoded_operands(merged, appended.entry.code.clone());
+    assert_eq!(ops[0].1[0], 1, "the call targets the appended slot");
 }
